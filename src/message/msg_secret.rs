@@ -764,7 +764,22 @@ impl Client {
                 .map(|j| j.to_non_ad_string())
                 .filter(|s| *s != target_sender_str),
             Err(_) => None,
-        };
+        }
+        .or_else(|| {
+            // Our own LID↔PN row may not be in the mapping table. For a
+            // 1:1 bot reply the target sender is us, so the alternate
+            // form is simply our other identity.
+            let own_lid = self.lid().map(|j| j.to_non_ad_string());
+            let own_pn = self.pn().map(|j| j.to_non_ad_string());
+            let alt = if own_lid.as_deref() == Some(target_sender_str.as_str()) {
+                own_pn
+            } else if own_pn.as_deref() == Some(target_sender_str.as_str()) {
+                own_lid
+            } else {
+                None
+            };
+            alt.filter(|s| *s != target_sender_str)
+        });
 
         let attempt = |sender: &str, msg_id: &str| {
             let ctx = BotMessageContext {
