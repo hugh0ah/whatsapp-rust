@@ -2156,13 +2156,20 @@ impl UnavailableType {
         }
     }
 
-    /// Bot, hosted and view-once fanouts are the three subtypes
-    /// `WAWebNonMessageDataRequestPlaceholderMessageResendUtils` excludes from
-    /// placeholder-resend: the phone won't share that content with a companion,
-    /// so a resend to our own device only returns empty. A plain fanout
+    /// Bot and hosted fanouts are the subtypes
+    /// `WAWebNonMessageDataRequestPlaceholderMessageResendUtils` excludes
+    /// from placeholder-resend: the phone won't share that content with a
+    /// companion, so a resend to our own device only returns empty.
+    ///
+    /// View-once is deliberately NOT excluded here, unlike WA Web: WA Web
+    /// is a web-class companion, which the server filters view-once
+    /// fanout for, so its resends come back empty by construction. A
+    /// desktop-class companion may still be served the full message by
+    /// the phone; where it is not, the resend returns empty and the
+    /// placeholder stands, no worse than skipping it. A plain fanout
     /// (`Unknown`) stays recoverable.
     pub fn is_unrecoverable_fanout(&self) -> bool {
-        matches!(self, Self::ViewOnce | Self::Hosted | Self::Bot)
+        matches!(self, Self::Hosted | Self::Bot)
     }
 }
 
@@ -3338,7 +3345,9 @@ mod tests {
         use UnavailableType::*;
         assert!(Bot.is_unrecoverable_fanout());
         assert!(Hosted.is_unrecoverable_fanout());
-        assert!(ViewOnce.is_unrecoverable_fanout());
+        // View-once stays recoverable: a desktop-class companion may be
+        // served the full message by the phone (see the doc comment).
+        assert!(!ViewOnce.is_unrecoverable_fanout());
         assert!(!Unknown.is_unrecoverable_fanout());
     }
 

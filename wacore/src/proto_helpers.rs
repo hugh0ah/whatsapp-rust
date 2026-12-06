@@ -476,6 +476,26 @@ impl MessageExt for wa::Message {
     }
 
     fn set_context_info(&mut self, context: wa::ContextInfo) -> bool {
+        // Wrappers carry no context of their own; the carrier is the
+        // message inside, mirroring `get_base_message`'s unwrap order.
+        macro_rules! recurse_wrapper {
+            ($field:ident) => {
+                if let Some(wrapper) = self.$field.as_option_mut()
+                    && let Some(inner) = wrapper.message.as_option_mut()
+                {
+                    return inner.set_context_info(context);
+                }
+            };
+        }
+        recurse_wrapper!(device_sent_message);
+        recurse_wrapper!(ephemeral_message);
+        recurse_wrapper!(view_once_message);
+        recurse_wrapper!(view_once_message_v2);
+        recurse_wrapper!(view_once_message_v2_extension);
+        recurse_wrapper!(document_with_caption_message);
+        recurse_wrapper!(edited_message);
+        recurse_wrapper!(audio_sticker_message);
+
         macro_rules! try_attach {
             ($($field:ident => $tag:ident / $($module:ident)::+),+ $(,)?) => {
                 $(

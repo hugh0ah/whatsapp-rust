@@ -669,13 +669,18 @@ impl Client {
         {
             // WA Web never placeholder-resends bot, hosted or view-once
             // <unavailable> fanouts (WAWebNonMessageDataRequestPlaceholderMessageResendUtils
-            // skips those subtypes). The phone won't share that content with a
-            // companion, so a resend to our own device only comes back empty and
-            // surfaces a spurious "Finished syncing" notification for each one.
-            // Detect the three the way WA Web's parser does (bot via a <bot>
-            // child, hosted via the `hosted` attr, view-once via the `type`
-            // attr) and skip the PDO for them, still dispatching the event and
-            // acking. A plain fanout (Unknown) stays recoverable via PDO.
+            // skips those subtypes). The phone won't share bot or hosted
+            // content with a companion, so a resend to our own device only
+            // comes back empty and surfaces a spurious "Finished syncing"
+            // notification for each one. Detect the subtypes the way WA
+            // Web's parser does (bot via a <bot> child, hosted via the
+            // `hosted` attr, view-once via the `type` attr) and skip the
+            // PDO for the unrecoverable ones, still dispatching the event
+            // and acking. View-once stays recoverable here (see
+            // `UnavailableType::is_unrecoverable_fanout`): a desktop-class
+            // companion may still be served the full message by the
+            // phone, and an empty resend leaves the placeholder standing.
+            // A plain fanout (Unknown) stays recoverable via PDO.
             let is_bot = nr.get_optional_child("bot").is_some();
             // `hosted` is a wire boolean (server sends "true"/"1"), so coerce it
             // instead of matching one spelling and misclassifying the rest.
