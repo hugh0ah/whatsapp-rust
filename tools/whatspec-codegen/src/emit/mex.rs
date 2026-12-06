@@ -1,0 +1,706 @@
+//! `wacore/src/iq/mex_operations.rs`: typed inputs and outputs for every
+//! persisted Relay operation.
+//!
+//! One `pub mod` per operation, so a caller that names one operation pulls in
+//! that operation's types and nothing else.
+
+use std::collections::{BTreeMap, HashSet};
+
+use crate::ir::{MexIr, TypeNode};
+use crate::naming::{pascal_case, rust_ident, rust_lit, snake_case, unique_ident};
+
+const HEADER: &str = "\
+//! One module per persisted GraphQL operation: typed `Variables` + `Response`
+//! plus `DOC_ID`/`OPERATION_KIND`/`NAME`. Depends only on `serde`.
+//!
+//! Construct with `Default` and assign fields. New optional fields preserve this
+//! construction path. `None` omits a key; it supplies no protocol default.
+//! Shapes are inferred from a Web capture, not server-requiredness validation.
+
+#![allow(clippy::all)]
+
+use serde::{Deserialize, Serialize};
+
+// Historical contracts retained at their public paths; see the sibling's provenance.
+pub use super::mex_operations_unlisted::{
+    biz_custom_url_get_user_graphql, create_labyrinth_backup, debug_labyrinth_inbox_snapshot, debug_labyrinth_range,
+    eb_message_metadata_query, rotate_labyrinth_epoch, team_link_create_invitation,
+    team_link_list_invitations, team_link_remove_invitation, upload_labyrinth_messages,
+    fetch_about_status, internal_directory_fetch_members,
+};
+";
+
+pub fn preserve_compatibility(ir: &mut MexIr) -> anyhow::Result<()> {
+    retain_historical_fields(ir)?;
+    let retained = snapshot_retention()?;
+    apply_retained_fields(ir, retained.fields)?;
+    for name in [
+        "BizCustomUrlGetUserGraphql",
+        "CreateLabyrinthBackup",
+        "DebugLabyrinthInboxSnapshot",
+        "DebugLabyrinthRange",
+        "EBMessageMetadataQuery",
+        "RotateLabyrinthEpoch",
+        "TeamLinkCreateInvitation",
+        "TeamLinkListInvitations",
+        "TeamLinkRemoveInvitation",
+        "UploadLabyrinthMessages",
+        "FetchAboutStatus",
+        "InternalDirectoryFetchMembers",
+    ] {
+        anyhow::ensure!(
+            !ir.operations.contains_key(name),
+            "upstream reclaimed {name}; reconcile mex_operations_unlisted before regenerating"
+        );
+    }
+    if let Some(op) = ir.operations.get_mut("ContactManagerCustomerProfiles") {
+        // WAWebContactManagerCustomerProfilesQuery, bundle 0544c41fc2699b34,
+        // bytes 353258..357878 in set d6ab7ae601ed: candidateLids is passed
+        // through with [] as the nullish fallback, not converted to a string.
+        // Keep the previous array API instead of propagating the IR's fallback
+        // inference. A new document must be reviewed against its own source.
+        anyhow::ensure!(
+            op.doc_id == "29693690733569730",
+            "review ContactManagerCustomerProfiles before changing its retained input shape"
+        );
+        // The same reviewed module passes includeCustomFields === true. It is a
+        // newly captured variable, not a string-valued compatibility field.
+        match op.variables_shape.get_mut("includeCustomFields") {
+            Some(TypeNode::Leaf(kind)) if matches!(kind.as_str(), "string" | "boolean") => {
+                *kind = "boolean".into()
+            }
+            _ => anyhow::bail!("review ContactManagerCustomerProfiles includeCustomFields type"),
+        }
+        let Some(TypeNode::Object(input)) = op.variables_shape.get_mut("input") else {
+            anyhow::bail!("ContactManagerCustomerProfiles input is no longer an object");
+        };
+        let Some(candidate) = input.get_mut("candidate_lids") else {
+            anyhow::bail!("ContactManagerCustomerProfiles lost candidate_lids");
+        };
+        match candidate {
+            TypeNode::Leaf(kind) if kind == "string" => {
+                *candidate = TypeNode::Array(vec![TypeNode::Leaf("string".into())]);
+            }
+            TypeNode::Array(elements) if matches!(elements.as_slice(), [TypeNode::Leaf(kind)] if kind == "string") =>
+                {}
+            _ => anyhow::bail!("review ContactManagerCustomerProfiles candidate_lids type"),
+        }
+    }
+    Ok(())
+}
+
+// Retaining an optional SDK field does not assert its current server support.
+// Bound each exception to the reviewed operation document and parent shape.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetainedField {
+    operation: String,
+    doc_id: String,
+    reviewed_doc_id: Option<String>,
+    root: String,
+    path: Vec<String>,
+    retained: TypeNode,
+    observed: Option<TypeNode>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SnapshotRetention {
+    source_rev: String,
+    fields: Vec<RetainedField>,
+}
+
+fn snapshot_retention() -> anyhow::Result<SnapshotRetention> {
+    let retained: SnapshotRetention =
+        serde_json::from_str(include_str!("../../fixtures/mex-snapshot-retention.json"))?;
+    anyhow::ensure!(
+        retained.source_rev == "ae3880925bacd23863cc30ec480c9f82bfd869f1",
+        "historical MEX snapshot provenance changed"
+    );
+    Ok(retained)
+}
+
+fn retain_historical_fields(ir: &mut MexIr) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Fixture {
+        source_rev: String,
+        wa_version: String,
+        fields: Vec<RetainedField>,
+    }
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("../../fixtures/mex-retained-shapes.json"))?;
+    ensure!(
+        fixture.source_rev == "c581c20a9d0605df49abf297f2e7cfc04ccf1ff7"
+            && fixture.wa_version == "2.3000.1047483476",
+        "historical MEX provenance changed"
+    );
+    apply_retained_fields(ir, fixture.fields)
+}
+
+fn apply_retained_fields(ir: &mut MexIr, fields: Vec<RetainedField>) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    for entry in fields {
+        let Some(op) = ir.operations.get_mut(&entry.operation) else {
+            continue;
+        };
+        ensure!(
+            op.doc_id
+                == entry
+                    .reviewed_doc_id
+                    .as_ref()
+                    .unwrap_or(&entry.doc_id)
+                    .as_str(),
+            "review retained MEX fields for {}",
+            entry.operation
+        );
+        let root = match entry.root.as_str() {
+            "variablesShape" => &mut op.variables_shape,
+            "response" => &mut op.response,
+            _ => anyhow::bail!("unsupported retained MEX root"),
+        };
+        let (last, parents) = entry.path.split_last().context("empty retained MEX path")?;
+        let mut fields = root;
+        let mut index = 0;
+        while index < parents.len() {
+            let node = fields
+                .get_mut(&parents[index])
+                .context("retained MEX parent missing")?;
+            index += 1;
+            let node = if parents.get(index).is_some_and(|p| p == "[]") {
+                index += 1;
+                let TypeNode::Array(items) = node else {
+                    anyhow::bail!("retained MEX array changed");
+                };
+                ensure!(items.len() == 1, "retained MEX array shape changed");
+                &mut items[0]
+            } else {
+                node
+            };
+            let TypeNode::Object(object) = node else {
+                anyhow::bail!("retained MEX object changed");
+            };
+            fields = object;
+        }
+        let current = fields.get(last);
+        ensure!(
+            current == entry.observed.as_ref() || current == Some(&entry.retained),
+            "retained MEX field requires review: {} {:?}",
+            entry.operation,
+            entry.path
+        );
+        fields.insert(last.clone(), entry.retained);
+    }
+    Ok(())
+}
+
+pub fn generate(ir: &MexIr) -> String {
+    let mut out = super::header("typed mex operations", &ir.wa_version);
+    out.push_str(HEADER);
+
+    let mut used_mods = HashSet::new();
+    for (short, op) in &ir.operations {
+        // An operation named e.g. `match` would otherwise emit `pub mod match`.
+        let module = unique_ident(&snake_case(short), &mut used_mods, "op");
+        let mut b = Builder::default();
+        // Both before either walk: a nested object inside `variables_shape` can
+        // just as easily want the name `Response`.
+        b.reserve("Variables");
+        b.reserve("Response");
+        b.register("Variables", &op.variables_shape);
+        b.register("Response", &op.response);
+
+        let kind = op.operation_kind.as_str();
+        out.push_str(&format!("\n/// `{}` ({kind}).\n", op.original_name));
+        out.push_str(&format!("pub mod {module} {{\n"));
+        out.push_str("    use super::{Deserialize, Serialize};\n\n");
+        out.push_str(&format!(
+            "    pub const NAME: &str = {};\n",
+            rust_lit(&op.original_name)
+        ));
+        out.push_str(&format!(
+            "    pub const DOC_ID: &str = {};\n",
+            rust_lit(&op.doc_id)
+        ));
+        out.push_str(&format!(
+            "    pub const OPERATION_KIND: &str = {};\n",
+            rust_lit(kind)
+        ));
+        // The declared variable names, so a test can check a payload against
+        // them instead of a literal transcribed from the bundle by hand.
+        let keys: Vec<String> = op.variables_shape.keys().map(|k| rust_lit(k)).collect();
+        out.push_str(&format!(
+            "    pub const VARIABLE_KEYS: &[&str] = &[{}];\n\n",
+            keys.join(", ")
+        ));
+        for s in &b.structs {
+            out.push_str(&s.render("    "));
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
+/// A generated struct: name plus ordered `(rust_field, json_key, type)`.
+struct StructDef {
+    name: String,
+    fields: Vec<(String, String, String)>,
+}
+
+impl StructDef {
+    /// Shape signature used to merge identical structs. The JSON key is part of
+    /// it: two structs with the same Rust fields but different `serde(rename)`
+    /// keys are different types on the wire.
+    fn signature(&self) -> String {
+        self.fields
+            .iter()
+            .map(|(r, json, t)| format!("{json}={r}:{t}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn render(&self, indent: &str) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "{indent}#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n"
+        ));
+        s.push_str(&format!("{indent}#[non_exhaustive]\n"));
+        s.push_str(&format!("{indent}pub struct {} {{\n", self.name));
+        for (rust_field, json_key, ty) in &self.fields {
+            if rust_field.trim_start_matches("r#") != json_key {
+                s.push_str(&format!(
+                    "{indent}    #[serde(rename = {})]\n",
+                    rust_lit(json_key)
+                ));
+            }
+            s.push_str(&format!(
+                "{indent}    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n"
+            ));
+            s.push_str(&format!("{indent}    pub {rust_field}: {ty},\n"));
+        }
+        s.push_str(&format!("{indent}}}\n"));
+        s
+    }
+}
+
+#[derive(Default)]
+struct Builder {
+    structs: Vec<StructDef>,
+    /// Struct name to its signature, to merge identical shapes and disambiguate
+    /// distinct shapes that want the same name.
+    by_name: BTreeMap<String, String>,
+    /// Names the operation module has to expose verbatim.
+    reserved: HashSet<String>,
+}
+
+impl Builder {
+    /// Claim a name for a top-level struct before any nested object can take it.
+    ///
+    /// Children are interned before their parent, so without this a response
+    /// field literally named `response` renames the operation's own `Response`
+    /// to `Response2` — a generated-API break that depends on field naming luck.
+    fn reserve(&mut self, name: &str) {
+        self.reserved.insert(name.to_string());
+    }
+
+    fn register(&mut self, name: &str, fields: &BTreeMap<String, TypeNode>) -> String {
+        let def = self.struct_def(name, fields);
+        self.intern(def, true)
+    }
+
+    /// Build one struct, interning any object-typed field as its own struct.
+    fn struct_def(&mut self, name: &str, fields: &BTreeMap<String, TypeNode>) -> StructDef {
+        let mut def = StructDef {
+            name: name.to_string(),
+            fields: Vec::new(),
+        };
+        // `rust_ident` is not injective: `fooBar` and `foo_bar` are one Rust
+        // field. Two of them in the same object would emit the field twice.
+        let mut used_fields = HashSet::new();
+        for (key, node) in fields {
+            let ty = self.field_type(node, &pascal_case(key));
+            let field = unique_ident(&rust_ident(key), &mut used_fields, "f");
+            def.fields
+                .push((field, key.clone(), format!("Option<{ty}>")));
+        }
+        def
+    }
+
+    fn field_type(&mut self, node: &TypeNode, name_hint: &str) -> String {
+        match node {
+            TypeNode::Leaf(tag) => scalar_rust(tag).to_string(),
+            TypeNode::Array(items) => {
+                // The IR carries a single element shape; an empty array would
+                // still have to name a type.
+                let inner = items
+                    .first()
+                    .map(|n| self.field_type(n, name_hint))
+                    .unwrap_or_else(|| "String".to_string());
+                format!("Vec<{inner}>")
+            }
+            TypeNode::Object(map) => {
+                let def = self.struct_def(name_hint, map);
+                self.intern(def, false)
+            }
+        }
+    }
+
+    fn intern(&mut self, mut def: StructDef, top_level: bool) -> String {
+        if def.name.is_empty() {
+            def.name = "Item".to_string();
+        }
+        let sig = def.signature();
+        let base = def.name.clone();
+        let mut name = base.clone();
+        let mut n = 2;
+        loop {
+            if !top_level && self.reserved.contains(&name) {
+                name = format!("{base}{n}");
+                n += 1;
+                continue;
+            }
+            match self.by_name.get(&name) {
+                Some(existing) if *existing == sig => return name,
+                Some(_) => {
+                    name = format!("{base}{n}");
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        def.name = name.clone();
+        self.by_name.insert(name.clone(), sig);
+        self.structs.push(def);
+        name
+    }
+}
+
+/// The IR's scalar tags. Anything else, including `enum:A|B` and `unknown`,
+/// deserializes as a string: the extractor cannot prove a closed variant set,
+/// and a wrong enum would fail the whole response.
+fn scalar_rust(tag: &str) -> &'static str {
+    match tag {
+        "number" => "i64",
+        "boolean" => "bool",
+        _ => "String",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_operation_reappearance_requires_reconciliation() {
+        let mut ir = ir("CreateLabyrinthBackup", op(&[], &[]));
+        assert!(
+            preserve_compatibility(&mut ir)
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile")
+        );
+    }
+
+    #[test]
+    fn retained_fields_are_idempotent_and_reject_new_document_or_shape() {
+        let mut operation = op(&[("request", obj(&[("order", obj(&[]))]))], &[]);
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../fixtures/mex-retained-shapes.json")).unwrap();
+        operation.doc_id = fixture["fields"][0]["docId"].as_str().unwrap().into();
+        let mut value = ir("BizQueryOrder", operation);
+        retain_historical_fields(&mut value).unwrap();
+        retain_historical_fields(&mut value).unwrap();
+        value.operations.get_mut("BizQueryOrder").unwrap().doc_id = "changed".into();
+        assert!(retain_historical_fields(&mut value).is_err());
+        value.operations.get_mut("BizQueryOrder").unwrap().doc_id =
+            fixture["fields"][0]["docId"].as_str().unwrap().into();
+        value
+            .operations
+            .get_mut("BizQueryOrder")
+            .unwrap()
+            .variables_shape
+            .insert("request".into(), leaf("string"));
+        assert!(retain_historical_fields(&mut value).is_err());
+    }
+
+    #[test]
+    fn candidate_array_override_is_bound_to_the_reviewed_document() {
+        let mut operation = op(
+            &[
+                ("input", obj(&[("candidate_lids", leaf("string"))])),
+                ("includeCustomFields", leaf("string")),
+            ],
+            &[(
+                "xfb_wa_customer_profiles",
+                obj(&[("profiles", TypeNode::Array(vec![obj(&[])]))]),
+            )],
+        );
+        operation.doc_id = "29693690733569730".into();
+        let mut ir = ir("ContactManagerCustomerProfiles", operation);
+        preserve_compatibility(&mut ir).unwrap();
+        assert!(generate(&ir).contains("pub candidate_lids: Option<Vec<String>>"));
+        assert!(generate(&ir).contains("pub include_custom_fields: Option<bool>"));
+        preserve_compatibility(&mut ir).unwrap();
+        ir.operations
+            .get_mut("ContactManagerCustomerProfiles")
+            .unwrap()
+            .doc_id = "new".into();
+        assert!(preserve_compatibility(&mut ir).is_err());
+    }
+    use crate::ir::{MexOperation, MexOperationKind};
+
+    fn leaf(t: &str) -> TypeNode {
+        TypeNode::Leaf(t.to_string())
+    }
+
+    fn obj(fields: &[(&str, TypeNode)]) -> TypeNode {
+        TypeNode::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn ir(key: &str, op: MexOperation) -> MexIr {
+        MexIr {
+            wa_version: "2.3000.1".into(),
+            operations: BTreeMap::from([(key.to_string(), op)]),
+        }
+    }
+
+    fn op(variables: &[(&str, TypeNode)], response: &[(&str, TypeNode)]) -> MexOperation {
+        MexOperation {
+            original_name: "WAWebFetchThingQuery".into(),
+            doc_id: "123".into(),
+            operation_kind: MexOperationKind::Query,
+            variables_shape: variables
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            response: response
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn emits_a_module_with_the_persisted_ids_and_typed_shapes() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[("thing_id", leaf("string"))],
+                &[(
+                    "xwa2_thing",
+                    obj(&[("count", leaf("number")), ("ok", leaf("boolean"))]),
+                )],
+            ),
+        ));
+        assert!(code.contains("pub mod fetch_thing {"));
+        assert!(code.contains("pub const NAME: &str = \"WAWebFetchThingQuery\";"));
+        assert!(code.contains("pub const DOC_ID: &str = \"123\";"));
+        assert!(code.contains("pub const OPERATION_KIND: &str = \"query\";"));
+        assert!(code.contains("pub const VARIABLE_KEYS: &[&str] = &[\"thing_id\"];"));
+        assert!(code.contains("pub thing_id: Option<String>,"));
+        assert!(code.contains("pub count: Option<i64>,"));
+        assert!(code.contains("pub ok: Option<bool>,"));
+        assert!(code.contains("pub struct Xwa2Thing {"));
+        assert!(code.contains("pub xwa2_thing: Option<Xwa2Thing>,"));
+        // Nested structs are declared before the struct that names them.
+        let nested = code.find("pub struct Xwa2Thing").expect("nested struct");
+        let response = code.find("pub struct Response").expect("response struct");
+        assert!(nested < response);
+    }
+
+    #[test]
+    fn all_shapes_are_non_exhaustive_and_default_constructible() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[("a", leaf("boolean")), ("b", leaf("boolean"))],
+                &[("node", obj(&[("id", leaf("string"))]))],
+            ),
+        ));
+        assert!(
+            code.contains(
+                "#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n    #[non_exhaustive]\n    pub struct Variables {"
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains(
+                "#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n    #[non_exhaustive]\n    pub struct Node {"
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains("pub const VARIABLE_KEYS: &[&str] = &[\"a\", \"b\"];"),
+            "{code}"
+        );
+    }
+
+    /// An operation with no variables still gets the pair, so a caller and a
+    /// test can name them without knowing which kind of operation it is.
+    #[test]
+    fn an_operation_without_variables_still_declares_an_empty_key_list() {
+        let code = generate(&ir("FetchThing", op(&[], &[("ok", leaf("boolean"))])));
+        assert!(
+            code.contains("pub const VARIABLE_KEYS: &[&str] = &[];"),
+            "{code}"
+        );
+        assert!(
+            code.contains(
+                "#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n    #[non_exhaustive]\n    pub struct Variables {"
+            ),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn nested_shapes_share_the_evolution_policy() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[("a", leaf("boolean"))],
+                &[("variables", obj(&[("b", leaf("string"))]))],
+            ),
+        ));
+        assert!(
+            code.contains(
+                "#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n    #[non_exhaustive]\n    pub struct Variables2 {"
+            ),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn added_fields_preserve_default_construction_and_existing_wire_types() {
+        let mut input = ir("FetchThing", op(&[("id", leaf("string"))], &[]));
+        let before = generate(&input);
+        input
+            .operations
+            .get_mut("FetchThing")
+            .unwrap()
+            .variables_shape
+            .insert("future_option".into(), leaf("boolean"));
+        let after = generate(&input);
+        for code in [&before, &after] {
+            assert!(code.contains("#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n    #[non_exhaustive]\n    pub struct Variables"));
+            assert!(code.contains("pub id: Option<String>"));
+            assert_eq!(
+                code.matches("pub struct ").count(),
+                code.matches("#[non_exhaustive]").count()
+            );
+        }
+        assert!(after.contains("pub future_option: Option<bool>"));
+    }
+
+    #[test]
+    fn a_plural_field_becomes_a_vec_of_its_element_struct() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[],
+                &[(
+                    "items",
+                    TypeNode::Array(vec![obj(&[("id", leaf("string"))])]),
+                )],
+            ),
+        ));
+        assert!(code.contains("pub struct Items {"));
+        assert!(code.contains("pub items: Option<Vec<Items>>,"));
+    }
+
+    #[test]
+    fn json_keys_that_are_not_rust_idents_get_a_rename() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[],
+                &[("__typename", leaf("string")), ("type", leaf("string"))],
+            ),
+        ));
+        assert!(code.contains("#[serde(rename = \"__typename\")]"));
+        assert!(code.contains("pub typename: Option<String>,"));
+        // A raw identifier already spells its JSON key, so it needs no rename.
+        assert!(code.contains("pub r#type: Option<String>,"));
+        assert!(!code.contains("#[serde(rename = \"type\")]"));
+    }
+
+    #[test]
+    fn same_named_structs_with_different_shapes_are_kept_apart() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[("node", obj(&[("a", leaf("string"))]))],
+                &[("node", obj(&[("b", leaf("number"))]))],
+            ),
+        ));
+        assert!(code.contains("pub struct Node {"));
+        assert!(code.contains("pub struct Node2 {"));
+    }
+
+    #[test]
+    fn an_identical_shape_reused_under_the_same_name_is_emitted_once() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[("node", obj(&[("a", leaf("string"))]))],
+                &[("node", obj(&[("a", leaf("string"))]))],
+            ),
+        ));
+        assert_eq!(code.matches("pub struct Node {").count(), 1);
+        assert!(!code.contains("pub struct Node2"));
+    }
+
+    #[test]
+    fn a_nested_object_cannot_take_the_top_level_struct_names() {
+        // `op::Variables` and `op::Response` are the generated API. A field
+        // named after either one must not push the real struct to `Response2`.
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[("response", obj(&[("a", leaf("string"))]))],
+                &[("variables", obj(&[("b", leaf("string"))]))],
+            ),
+        ));
+        assert!(code.contains("pub struct Variables {"), "{code}");
+        assert!(code.contains("pub struct Response {"), "{code}");
+        assert!(code.contains("pub struct Response2 {"), "{code}");
+        assert!(code.contains("pub struct Variables2 {"), "{code}");
+    }
+
+    #[test]
+    fn two_keys_that_snake_case_alike_stay_two_fields() {
+        // `rust_ident` is not injective, and a struct cannot declare the same
+        // field twice.
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[],
+                &[("fooBar", leaf("string")), ("foo_bar", leaf("string"))],
+            ),
+        ));
+        assert_eq!(code.matches("pub foo_bar:").count(), 1, "{code}");
+        assert_eq!(code.matches("pub foo_bar_2:").count(), 1, "{code}");
+        // Both keys still deserialize from their own wire name.
+        assert!(code.contains("#[serde(rename = \"fooBar\")]"), "{code}");
+        assert!(code.contains("#[serde(rename = \"foo_bar\")]"), "{code}");
+    }
+
+    #[test]
+    fn an_unmodelled_leaf_tag_falls_back_to_string() {
+        let code = generate(&ir(
+            "FetchThing",
+            op(
+                &[],
+                &[("state", leaf("enum:ON|OFF")), ("x", leaf("unknown"))],
+            ),
+        ));
+        assert!(code.contains("pub state: Option<String>,"));
+        assert!(code.contains("pub x: Option<String>,"));
+    }
+}
