@@ -960,8 +960,91 @@ impl Client {
                     }
                 }
             }
-            match opened {
-                Some((rank, sender_form, msg_id_form, bot_form)) => {
+            // Second stage: a third-party bot backend may concatenate
+            // the HKDF info parts (msg id, target sender, bot) or the
+            // AAD in another order than WA Web. Try every order of the
+            // three parts and the plausible AAD layouts, over the
+            // resolved secret and the newest candidates; only the GCM
+            // tag can say which layout the backend used.
+            let mut opened2: Option<(
+                usize,
+                &'static str,
+                &'static str,
+                &'static str,
+                usize,
+                usize,
+            )> = None;
+            if opened.is_none() {
+                const STAGE2_SECRETS: usize = 49;
+                let orders: [[usize; 3]; 6] = [
+                    [0, 1, 2],
+                    [0, 2, 1],
+                    [1, 0, 2],
+                    [1, 2, 0],
+                    [2, 0, 1],
+                    [2, 1, 0],
+                ];
+                let stage2_ids: Vec<(&'static str, &str)> = msg_id_variants
+                    .iter()
+                    .filter(|(form, _)| matches!(*form, "reply" | "target"))
+                    .map(|(form, id)| (*form, id.as_str()))
+                    .collect();
+                'sweep2: for (index, candidate) in
+                    sweep_secrets.iter().take(STAGE2_SECRETS).enumerate()
+                {
+                    for (sender_form, sender) in &sender_variants {
+                        for &(msg_id_form, msg_id) in &stage2_ids {
+                            for (bot_form, bot) in &bot_variants {
+                                let parts: [&[u8]; 3] =
+                                    [msg_id.as_bytes(), sender.as_bytes(), bot.as_bytes()];
+                                let aads: [Vec<u8>; 5] = [
+                                    [msg_id.as_bytes(), &[0u8], bot.as_bytes()].concat(),
+                                    [bot.as_bytes(), &[0u8], msg_id.as_bytes()].concat(),
+                                    [msg_id.as_bytes(), bot.as_bytes()].concat(),
+                                    [bot.as_bytes(), msg_id.as_bytes()].concat(),
+                                    Vec::new(),
+                                ];
+                                for (order_idx, order) in orders.iter().enumerate() {
+                                    let info: Vec<u8> = order
+                                        .iter()
+                                        .flat_map(|&i| parts[i].iter().copied())
+                                        .collect();
+                                    for (aad_idx, aad) in aads.iter().enumerate() {
+                                        // The standard layout already
+                                        // failed in the first stage.
+                                        if order_idx == 0 && aad_idx == 0 {
+                                            continue;
+                                        }
+                                        attempts += 1;
+                                        if let Ok(p) =
+                                            wacore::bot_message::decrypt_bot_message_with_info(
+                                                candidate,
+                                                enc_iv,
+                                                enc_payload,
+                                                &info,
+                                                aad,
+                                            )
+                                        {
+                                            plaintext = Some(p);
+                                            opened2 = Some((
+                                                index + 1,
+                                                *sender_form,
+                                                msg_id_form,
+                                                *bot_form,
+                                                order_idx,
+                                                aad_idx,
+                                            ));
+                                            break 'sweep2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match (opened, opened2) {
+                (Some((rank, sender_form, msg_id_form, bot_form)), _) => {
                     log::info!(
                         "[msg:{}] msmsg sweep: candidates={} attempts={} opened=true rank={} sender_form={} msg_id_form={} bot_form={}",
                         info.id,
@@ -973,7 +1056,21 @@ impl Client {
                         bot_form
                     );
                 }
-                None => {
+                (None, Some((rank, sender_form, msg_id_form, bot_form, order, aad))) => {
+                    log::info!(
+                        "[msg:{}] msmsg sweep: candidates={} attempts={} opened=true rank={} sender_form={} msg_id_form={} bot_form={} order={} aad={}",
+                        info.id,
+                        candidates.len(),
+                        attempts,
+                        rank,
+                        sender_form,
+                        msg_id_form,
+                        bot_form,
+                        order,
+                        aad
+                    );
+                }
+                (None, None) => {
                     log::info!(
                         "[msg:{}] msmsg sweep: candidates={} attempts={} opened=false rank=0 sender_form=none msg_id_form=none bot_form=none",
                         info.id,

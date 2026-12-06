@@ -167,6 +167,41 @@ pub fn decrypt_bot_message(
     Ok(out)
 }
 
+/// Sweep-only variant of [`decrypt_bot_message`] with an explicit HKDF
+/// info string and AAD, for telling apart a bot backend that
+/// concatenates the context parts in another order than WA Web. The
+/// standard path builds both from [`BotMessageContext`]; only the GCM
+/// tag can say which layout a given backend used.
+pub fn decrypt_bot_message_with_info(
+    message_secret: &[u8],
+    enc_iv: &[u8],
+    enc_payload: &[u8],
+    info: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, BotMessageError> {
+    let nonce: &[u8; GCM_IV_SIZE] =
+        enc_iv
+            .try_into()
+            .map_err(|_| BotMessageError::InvalidIvLength {
+                expected: GCM_IV_SIZE,
+                got: enc_iv.len(),
+            })?;
+    if enc_payload.len() < GCM_TAG_SIZE {
+        return Err(BotMessageError::PayloadTooShort {
+            need: GCM_TAG_SIZE,
+            got: enc_payload.len(),
+        });
+    }
+    let base = derive_base_bot_key(message_secret)?;
+    let mut key = [0u8; KEY_SIZE];
+    crate::crypto::hkdf_sha256_into(&base, None, info, &mut key)
+        .expect("HKDF expand with 32-byte output never fails");
+    let mut out = Vec::with_capacity(enc_payload.len().saturating_sub(GCM_TAG_SIZE));
+    aes_256_gcm_decrypt(&key, nonce, aad, enc_payload, &mut out)
+        .map_err(|_| BotMessageError::AuthenticationFailed)?;
+    Ok(out)
+}
+
 /// Encrypt counterpart, only used by tests / a future outbound bot path.
 ///
 /// Returns `(ciphertext_with_tag, iv)`.
