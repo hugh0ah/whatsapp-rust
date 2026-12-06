@@ -259,6 +259,27 @@ pub fn within_seed_horizon(
 pub trait OriginalMessageResolver: Send + Sync {
     async fn resolve_msg_secret(&self, chat: &str, sender: &str, msg_id: &str) -> Option<[u8; 32]>;
 
+    /// Every parent secret the app holds for the chat, best first, for a
+    /// fallback sweep after the single-secret lookup failed to open a bot
+    /// reply.
+    ///
+    /// A bot backend may anchor its replies to a parent other than the one
+    /// `<meta>` names (one echoes a constant id no filed message carries),
+    /// so the exact lookup can hold the right secret and still never offer
+    /// it. When the single secret does not open the payload, the core asks
+    /// for the candidate list and tries each in turn; the GCM tag decides,
+    /// so a wrong candidate costs only the same failed open an absent
+    /// secret would. Defaults to no candidates, which keeps the
+    /// single-secret behaviour for resolvers that do not implement this.
+    async fn resolve_msg_secret_candidates(
+        &self,
+        _chat: &str,
+        _sender: &str,
+        _msg_id: &str,
+    ) -> Vec<[u8; 32]> {
+        Vec::new()
+    }
+
     /// Metadata-carrying variant of [`Self::resolve_msg_secret`].
     ///
     /// An app that stores its own messages also knows the parent's event time,
@@ -288,6 +309,16 @@ pub trait OriginalMessageResolver: Send + Sync {
 #[async_trait(?Send)]
 pub trait OriginalMessageResolver {
     async fn resolve_msg_secret(&self, chat: &str, sender: &str, msg_id: &str) -> Option<[u8; 32]>;
+
+    /// See the native trait's [`OriginalMessageResolver::resolve_msg_secret_candidates`].
+    async fn resolve_msg_secret_candidates(
+        &self,
+        _chat: &str,
+        _sender: &str,
+        _msg_id: &str,
+    ) -> Vec<[u8; 32]> {
+        Vec::new()
+    }
 
     /// See the native trait's [`OriginalMessageResolver::resolve_msg_secret_with_metadata`].
     async fn resolve_msg_secret_with_metadata(
@@ -364,6 +395,46 @@ mod tests {
             got.message_ts_or_zero(),
             0,
             "an absent timestamp reads as unknown for the shared window check"
+        );
+    }
+
+    /// The candidates sweep defaults to no candidates, so a resolver that
+    /// only implements the single-secret lookup keeps its behaviour; one
+    /// that overrides it hands back its list in order.
+    #[tokio::test]
+    async fn candidates_default_to_empty_and_override_in_order() {
+        struct Legacy;
+        #[async_trait]
+        impl OriginalMessageResolver for Legacy {
+            async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<[u8; 32]> {
+                None
+            }
+        }
+        assert!(
+            Legacy
+                .resolve_msg_secret_candidates("c", "s", "m")
+                .await
+                .is_empty()
+        );
+
+        struct Sweep;
+        #[async_trait]
+        impl OriginalMessageResolver for Sweep {
+            async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<[u8; 32]> {
+                None
+            }
+            async fn resolve_msg_secret_candidates(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Vec<[u8; 32]> {
+                vec![[0x01; 32], [0x02; 32]]
+            }
+        }
+        assert_eq!(
+            Sweep.resolve_msg_secret_candidates("c", "s", "m").await,
+            vec![[0x01; 32], [0x02; 32]]
         );
     }
 

@@ -781,13 +781,13 @@ impl Client {
             alt.filter(|s| *s != target_sender_str)
         });
 
-        let attempt = |sender: &str, msg_id: &str| {
+        let attempt = |secret: &[u8], sender: &str, msg_id: &str, bot: &str| {
             let ctx = BotMessageContext {
                 msg_id,
                 target_sender_user_jid: sender,
-                bot_user_jid: &bot_user_jid,
+                bot_user_jid: bot,
             };
-            decrypt_bot_message(&secret, enc_iv, enc_payload, &ctx)
+            decrypt_bot_message(secret, enc_iv, enc_payload, &ctx)
         };
 
         let mut sender_forms: Vec<&str> = vec![&target_sender_str];
@@ -804,7 +804,7 @@ impl Client {
         let mut used_alternate_sender = false;
         'attempts: for (sender_index, sender) in sender_forms.iter().enumerate() {
             for msg_id in &msg_ids {
-                match attempt(sender, msg_id) {
+                match attempt(&secret, sender, msg_id, &bot_user_jid) {
                     Ok(p) => {
                         plaintext = Some(p);
                         used_alternate_sender = sender_index > 0;
@@ -823,6 +823,98 @@ impl Client {
                 "[msg:{}] msmsg decrypted with alternate target_sender form",
                 info.id
             );
+        }
+
+        // Fallback sweep: the resolved secret did not open the reply under
+        // any sender/msg-id form. A bot backend may anchor its replies to
+        // a parent other than the one `<meta>` names (one echoes a constant
+        // target id no filed message carries, so the exact lookup can never
+        // offer the right secret), or key the HKDF on the echoed target id
+        // or the bot's chat JID rather than the reply id and sender JID.
+        // Ask the app resolver for every candidate secret it holds for the
+        // chat and try each against the wider context matrix; the GCM tag
+        // decides, so a wrong candidate only fails the open an absent
+        // secret would. Only an authentication failure can be cured this
+        // way — a shape rejection is identical under every secret.
+        if plaintext.is_none()
+            && primary_err
+                .as_ref()
+                .is_some_and(|e| e.stage() == wacore::bot_message::BotMessageFailure::Authentication)
+        {
+            // Bound the sweep so a huge candidate list cannot stall the
+            // receive lane: each attempt is two HKDF passes and one GCM
+            // open over a small payload.
+            const SWEEP_CANDIDATE_CAP: usize = 512;
+            let mut candidates = self
+                .resolve_msg_secret_candidates_via_app(
+                    &chat_for_lookup,
+                    &target_sender_str,
+                    alternate_sender_str.as_deref(),
+                    target_id,
+                )
+                .await;
+            candidates.truncate(SWEEP_CANDIDATE_CAP);
+
+            let mut sender_variants: Vec<(&'static str, &str)> =
+                vec![("primary", &target_sender_str)];
+            if let Some(alt) = alternate_sender_str.as_deref() {
+                sender_variants.push(("alternate", alt));
+            }
+            let mut msg_id_variants: Vec<(&'static str, &str)> = vec![("reply", primary_msg_id)];
+            if let Some(fb) = fallback_msg_id {
+                msg_id_variants.push(("edit", fb));
+            }
+            if !msg_id_variants.iter().any(|(_, id)| *id == target_id) {
+                msg_id_variants.push(("target", target_id));
+            }
+            let mut bot_variants: Vec<(&'static str, &str)> = vec![("sender", &bot_user_jid)];
+            if chat_for_lookup != bot_user_jid {
+                bot_variants.push(("chat", &chat_for_lookup));
+            }
+
+            // Rank 1 is the secret the normal path resolved (retried here
+            // under the wider context matrix); ranks 2.. are the app
+            // resolver's candidates in the order it offered them.
+            let mut sweep_secrets: Vec<&[u8]> = vec![&secret];
+            sweep_secrets.extend(candidates.iter().map(|c| c.as_slice()));
+            let mut attempts = 0usize;
+            let mut opened: Option<(usize, &'static str, &'static str, &'static str)> = None;
+            'sweep: for (index, candidate) in sweep_secrets.iter().enumerate() {
+                for &(sender_form, sender) in &sender_variants {
+                    for &(msg_id_form, msg_id) in &msg_id_variants {
+                        for &(bot_form, bot) in &bot_variants {
+                            attempts += 1;
+                            if let Ok(p) = attempt(candidate, sender, msg_id, bot) {
+                                plaintext = Some(p);
+                                opened = Some((index + 1, sender_form, msg_id_form, bot_form));
+                                break 'sweep;
+                            }
+                        }
+                    }
+                }
+            }
+            match opened {
+                Some((rank, sender_form, msg_id_form, bot_form)) => {
+                    log::info!(
+                        "[msg:{}] msmsg sweep: candidates={} attempts={} opened=true rank={} sender_form={} msg_id_form={} bot_form={}",
+                        info.id,
+                        candidates.len(),
+                        attempts,
+                        rank,
+                        sender_form,
+                        msg_id_form,
+                        bot_form
+                    );
+                }
+                None => {
+                    log::info!(
+                        "[msg:{}] msmsg sweep: candidates={} attempts={} opened=false rank=0 sender_form=none msg_id_form=none bot_form=none",
+                        info.id,
+                        candidates.len(),
+                        attempts
+                    );
+                }
+            }
         }
         let plaintext = match plaintext {
             Some(p) => p,
@@ -1172,6 +1264,53 @@ impl Client {
             Err(_) => {
                 log::warn!("[msg:{msg_id}] original_message_resolver timed out");
                 None
+            }
+        }
+    }
+
+    /// Ask the app-supplied resolver for every candidate parent secret it
+    /// holds for the chat, for the msmsg fallback sweep. Same timeout bound
+    /// and primary-then-alternate sender order as
+    /// [`Self::resolve_msg_secret_via_app`]; an empty list (no resolver, a
+    /// resolver without candidates, or a timeout) leaves the sweep with
+    /// only the secret the normal path already resolved.
+    pub(crate) async fn resolve_msg_secret_candidates_via_app(
+        &self,
+        chat: &str,
+        primary_sender: &str,
+        alternate_sender: Option<&str>,
+        msg_id: &str,
+    ) -> Vec<[u8; 32]> {
+        let Some(resolver) = self.cache_config.original_message_resolver.as_ref() else {
+            return Vec::new();
+        };
+        let lookup = async {
+            let candidates = resolver
+                .resolve_msg_secret_candidates(chat, primary_sender, msg_id)
+                .await;
+            if !candidates.is_empty() {
+                return candidates;
+            }
+            if let Some(alt) = alternate_sender
+                && alt != primary_sender
+            {
+                return resolver
+                    .resolve_msg_secret_candidates(chat, alt, msg_id)
+                    .await;
+            }
+            Vec::new()
+        };
+        match wacore::runtime::timeout(
+            &*self.runtime,
+            self.cache_config.msg_secret_resolver_timeout,
+            lookup,
+        )
+        .await
+        {
+            Ok(candidates) => candidates,
+            Err(_) => {
+                log::warn!("[msg:{msg_id}] original_message_resolver candidates timed out");
+                Vec::new()
             }
         }
     }
