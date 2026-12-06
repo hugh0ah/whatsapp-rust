@@ -855,22 +855,61 @@ impl Client {
                 .await;
             candidates.truncate(SWEEP_CANDIDATE_CAP);
 
-            let mut sender_variants: Vec<(&'static str, &str)> =
-                vec![("primary", &target_sender_str)];
+            // Every identity form either side of the context could take:
+            // the target sender as `<meta>` echoed it, its LID/PN
+            // alternate, and our own two identities outright (the
+            // alternate lookup above can come back empty when the
+            // mapping row is missing, and a sweep that never tries the
+            // other family fails for every secret). Likewise the bot
+            // as stanza sender, as chat, and as its alternate identity.
+            // Ids travel in both hex cases, so each id form is also
+            // tried lowercased. Duplicates collapse by value.
+            let mut sender_variants: Vec<(&'static str, String)> =
+                vec![("primary", target_sender_str.clone())];
             if let Some(alt) = alternate_sender_str.as_deref() {
-                sender_variants.push(("alternate", alt));
+                sender_variants.push(("alternate", alt.to_owned()));
             }
-            let mut msg_id_variants: Vec<(&'static str, &str)> = vec![("reply", primary_msg_id)];
+            if let Some(pn) = self.pn().map(|j| j.to_non_ad_string()) {
+                sender_variants.push(("own_pn", pn));
+            }
+            if let Some(lid) = self.lid().map(|j| j.to_non_ad_string()) {
+                sender_variants.push(("own_lid", lid));
+            }
+            let mut seen = std::collections::HashSet::new();
+            sender_variants.retain(|(_, value)| seen.insert(value.clone()));
+
+            let mut msg_id_variants: Vec<(&'static str, String)> =
+                vec![("reply", primary_msg_id.to_owned())];
             if let Some(fb) = fallback_msg_id {
-                msg_id_variants.push(("edit", fb));
+                msg_id_variants.push(("edit", fb.to_owned()));
             }
-            if !msg_id_variants.iter().any(|(_, id)| *id == target_id) {
-                msg_id_variants.push(("target", target_id));
+            msg_id_variants.push(("target", target_id.to_owned()));
+            let lowered: Vec<(&'static str, String)> = msg_id_variants
+                .iter()
+                .map(|(form, id)| {
+                    let name = match *form {
+                        "reply" => "reply_lower",
+                        "edit" => "edit_lower",
+                        _ => "target_lower",
+                    };
+                    (name, id.to_lowercase())
+                })
+                .collect();
+            msg_id_variants.extend(lowered);
+            let mut seen = std::collections::HashSet::new();
+            msg_id_variants.retain(|(_, value)| seen.insert(value.clone()));
+
+            let mut bot_variants: Vec<(&'static str, String)> =
+                vec![("sender", bot_user_jid.clone())];
+            bot_variants.push(("chat", chat_for_lookup.clone()));
+            if let Ok(Some(alt)) = self
+                .alternate_msg_secret_jid(&backend, &info.source.sender)
+                .await
+            {
+                bot_variants.push(("bot_alt", alt.to_non_ad_string()));
             }
-            let mut bot_variants: Vec<(&'static str, &str)> = vec![("sender", &bot_user_jid)];
-            if chat_for_lookup != bot_user_jid {
-                bot_variants.push(("chat", &chat_for_lookup));
-            }
+            let mut seen = std::collections::HashSet::new();
+            bot_variants.retain(|(_, value)| seen.insert(value.clone()));
 
             // Rank 1 is the secret the normal path resolved (retried here
             // under the wider context matrix); ranks 2.. are the app
@@ -880,13 +919,13 @@ impl Client {
             let mut attempts = 0usize;
             let mut opened: Option<(usize, &'static str, &'static str, &'static str)> = None;
             'sweep: for (index, candidate) in sweep_secrets.iter().enumerate() {
-                for &(sender_form, sender) in &sender_variants {
-                    for &(msg_id_form, msg_id) in &msg_id_variants {
-                        for &(bot_form, bot) in &bot_variants {
+                for (sender_form, sender) in &sender_variants {
+                    for (msg_id_form, msg_id) in &msg_id_variants {
+                        for (bot_form, bot) in &bot_variants {
                             attempts += 1;
                             if let Ok(p) = attempt(candidate, sender, msg_id, bot) {
                                 plaintext = Some(p);
-                                opened = Some((index + 1, sender_form, msg_id_form, bot_form));
+                                opened = Some((index + 1, *sender_form, *msg_id_form, *bot_form));
                                 break 'sweep;
                             }
                         }
