@@ -1586,9 +1586,6 @@ fn fast_extract(history_msg: &[u8]) -> FastExtract<'_> {
     };
 
     let context_secret = outer.as_ref().and_then(|l| l.context_secret);
-    let Some(secret) = top_secret.or(context_secret) else {
-        return FastExtract::NoRecord;
-    };
 
     if !key_materialized
         && let Some(key) = deferred_key
@@ -1609,6 +1606,7 @@ fn fast_extract(history_msg: &[u8]) -> FastExtract<'_> {
 
     let mut is_poll_or_event = false;
     let mut is_bot_invocation = outer.as_ref().is_some_and(|l| l.has_bot_metadata);
+    let mut base_secret = None;
     if let Some(outer_level) = outer {
         // botMetadata counts on the outer message and on the unwrapped base
         // (prost parity: `has(self) || has(base_message())`).
@@ -1621,7 +1619,14 @@ fn fast_extract(history_msg: &[u8]) -> FastExtract<'_> {
         }
         is_poll_or_event = base.is_poll_or_event;
         is_bot_invocation |= base.has_bot_metadata;
+        base_secret = base.context_secret;
     }
+
+    // Wrapped messages (ephemeral/view-once) can carry the secret on the
+    // base message's context rather than the outer level or field 49.
+    let Some(secret) = top_secret.or(context_secret).or(base_secret) else {
+        return FastExtract::NoRecord;
+    };
 
     FastExtract::Record(FastRecord {
         from_me,
@@ -2261,9 +2266,14 @@ fn message_invokes_bot(message: &wa::Message) -> bool {
 fn extract_message_context_secret(message: &wa::Message) -> Option<&[u8]> {
     message
         .message_context_info
-        .as_option()?
-        .message_secret
-        .as_deref()
+        .as_option()
+        .and_then(|c| c.message_secret.as_deref())
+        .or_else(|| {
+            base_message_view(message)
+                .message_context_info
+                .as_option()
+                .and_then(|c| c.message_secret.as_deref())
+        })
 }
 
 fn message_is_forwarded(message: &wa::Message) -> bool {

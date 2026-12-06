@@ -36,8 +36,22 @@ impl Client {
     ) {
         use wacore::proto_helpers::MessageExt;
 
-        let mci = msg.message_context_info.as_option();
-        let Some(secret_bytes) = mci.and_then(|m| m.message_secret.as_deref()) else {
+        // The secret rides on the outermost context the sender filled; for
+        // wrapped messages (ephemeral/view-once, e.g. bot-invocation protocol
+        // messages in disappearing bot chats) that is the base message, not
+        // the wrapper this function receives. WA Web stores the base
+        // message's secret in its row, so check both levels.
+        let secret_bytes = msg
+            .message_context_info
+            .as_option()
+            .and_then(|m| m.message_secret.as_deref())
+            .or_else(|| {
+                msg.get_base_message()
+                    .message_context_info
+                    .as_option()
+                    .and_then(|m| m.message_secret.as_deref())
+            });
+        let Some(secret_bytes) = secret_bytes else {
             return;
         };
         if msg.is_forwarded() {
