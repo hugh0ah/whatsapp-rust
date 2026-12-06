@@ -908,8 +908,36 @@ impl Client {
             {
                 bot_variants.push(("bot_alt", alt.to_non_ad_string()));
             }
+            // A bot addressed on the bot server also has a privacy id;
+            // the alternate lookup above only swaps PN/LID, so ask the
+            // mapping table for the bot's other form directly. A bot
+            // backend may key the HKDF on either.
+            for is_lid in [false, true] {
+                if let Ok(Some(entry)) = self
+                    .get_lid_pn_entry_by_user(&info.source.sender.user, is_lid)
+                    .await
+                {
+                    bot_variants.push((
+                        "bot_lid",
+                        Jid::new(&*entry.lid, wacore_binary::Server::Lid).to_non_ad_string(),
+                    ));
+                    bot_variants.push((
+                        "bot_pn",
+                        Jid::new(&*entry.phone_number, wacore_binary::Server::Pn)
+                            .to_non_ad_string(),
+                    ));
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             bot_variants.retain(|(_, value)| seen.insert(value.clone()));
+
+            // A third-party bot backend may also key the HKDF on its
+            // own JID as the target sender, where WA Web uses the
+            // parent sender; the sweep tries those forms too.
+            sender_variants.push(("bot_sender", bot_user_jid.clone()));
+            sender_variants.push(("bot_chat", chat_for_lookup.clone()));
+            let mut seen = std::collections::HashSet::new();
+            sender_variants.retain(|(_, value)| seen.insert(value.clone()));
 
             // Rank 1 is the secret the normal path resolved (retried here
             // under the wider context matrix); ranks 2.. are the app
