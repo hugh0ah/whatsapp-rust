@@ -1648,8 +1648,10 @@ impl Client {
         // example. The normal inbound lane captures it in
         // `prepare_shared_inbound_message`, but a PDO recovery bypasses that
         // lane and dispatches straight to the event bus, so capture here or
-        // the secret is seen and dropped.
-        self.maybe_capture_inbound_msg_secret(&message, &message_info)
+        // the secret is seen and dropped. The PDO-specific capture skips the
+        // forwarded bail: a phone-resent copy of our own message can carry
+        // forwarding flags from the resend itself.
+        self.capture_pdo_recovered_msg_secret(&message, &message_info)
             .await;
 
         let ephemeral_expiration = {

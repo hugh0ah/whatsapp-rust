@@ -107,6 +107,100 @@ impl Client {
         }
     }
 
+    /// Capture the secret of a message the phone re-sent for an explicit PDO
+    /// placeholder-resend request, and verify the write landed.
+    ///
+    /// Same extraction as [`Self::maybe_capture_inbound_msg_secret`], except
+    /// a phone-resent copy of our own message can carry forwarding flags from
+    /// the resend itself, so the forwarded bail does not apply here: the
+    /// request was explicit, the message is the one we asked for, and its
+    /// secret is ours. The outcome is logged as a fixed word (no secret
+    /// bytes, no ids) so the app's log redactor can keep the category.
+    pub(crate) async fn capture_pdo_recovered_msg_secret(
+        self: &Arc<Self>,
+        msg: &wa::Message,
+        info: &Arc<MessageInfo>,
+    ) {
+        use wacore::proto_helpers::MessageExt;
+
+        let secret_bytes = msg
+            .message_context_info
+            .as_option()
+            .and_then(|m| m.message_secret.as_deref())
+            .or_else(|| {
+                msg.get_base_message()
+                    .message_context_info
+                    .as_option()
+                    .and_then(|m| m.message_secret.as_deref())
+            });
+        let Some(secret_bytes) = secret_bytes else {
+            log::info!("PDO anchor capture: no secret on recovered message");
+            return;
+        };
+        const SECRET_LEN: usize = wacore::reporting_token::MESSAGE_SECRET_SIZE;
+        if secret_bytes.len() != SECRET_LEN {
+            log::info!("PDO anchor capture: wrong secret length");
+            return;
+        }
+        let policy = self.cache_config.msg_secret_policy;
+        if !policy.persists() {
+            log::info!("PDO anchor capture: skipped by policy");
+            return;
+        }
+        let chat_is_bot = info.source.chat.is_bot();
+        let class = wacore::msg_secret::classify(msg, chat_is_bot);
+        let message_ts = u64::try_from(info.timestamp.timestamp()).ok();
+        let primary = self.build_msg_secret_entry(
+            &info.source.chat,
+            &info.source.sender,
+            &info.id,
+            secret_bytes,
+            class,
+            message_ts,
+        );
+        let mut bot_alias = None;
+        if chat_is_bot
+            && let Some(sender) = self.dm_sender_identity_for(&info.source.chat).await
+            && sender.to_non_ad() != info.source.sender.to_non_ad()
+        {
+            bot_alias = self.build_msg_secret_entry(
+                &info.source.chat,
+                &sender,
+                &info.id,
+                secret_bytes,
+                class,
+                message_ts,
+            );
+        }
+        match (primary, bot_alias) {
+            (Some(primary), Some(alias)) => {
+                self.persist_msg_secret_entries(vec![primary, alias]).await
+            }
+            (Some(entry), None) | (None, Some(entry)) => {
+                self.msg_secret_buffer.queue_one(entry).await
+            }
+            (None, None) => {
+                log::info!("PDO anchor capture: entry not built");
+                return;
+            }
+        }
+        // The write-behind buffer holds the entry until the drain writes it,
+        // so a lookup here proves the capture landed.
+        let stored = self
+            .msg_secret_buffer
+            .lookup_stored(
+                &info.source.chat.to_non_ad_string(),
+                &info.source.sender.to_non_ad_string(),
+                &info.id,
+            )
+            .is_some();
+        if stored {
+            log::info!("PDO anchor capture: stored");
+        } else {
+            log::info!("PDO anchor capture: store lookup missed");
+        }
+    }
+
     /// Build one retention entry, applying the policy gates and computing the
     /// per-row deadline. Returns `None` when the policy skips this write (not
     /// persisting, or `BotOnly` and the class isn't `Bot`) or the secret isn't
