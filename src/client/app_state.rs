@@ -9848,4 +9848,70 @@ mod validation_prefetch_tests {
                 .is_none()
         );
     }
+
+    /// A `wasa_root_secret` record replayed from a snapshot — the path a
+    /// RegularHigh snapshot re-sync takes — must make the bot send path
+    /// find the root secret. This is the recovery a session that missed
+    /// the live push (it ran a build without the handler when the phone
+    /// provisioned the secret) depends on: without it the send goes out
+    /// plain and the server acks but never delivers it.
+    #[tokio::test]
+    async fn wasa_root_secret_snapshot_replay_makes_bot_send_params_available() {
+        use crate::appstate_sync::Mutation;
+
+        let client = crate::test_utils::create_test_client_with_name("wasa-snapshot-replay").await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(
+                "10000000001@lid".parse().unwrap(),
+            )))
+            .await;
+        // Fictitious bot JID: no production account is involved.
+        let bot_jid: Jid = "155501234567890@bot".parse().unwrap();
+        assert!(client.wasa_params_for_bot(&bot_jid).await.is_none());
+
+        let mut entry = wa::sync_action_value::wasa_root_secret_action::RootSecretEntry::default();
+        entry.id = Some("root-test-1".to_string());
+        entry.root_secret = Some(vec![0x5A; 32]);
+        entry.epoch = Some(7);
+        entry.status =
+            Some(wa::sync_action_value::wasa_root_secret_action::root_secret_entry::Status::ACTIVE);
+        let mut action = wa::sync_action_value::WASARootSecretAction::default();
+        action.secrets = vec![entry];
+        let mut value = wa::SyncActionValue::default();
+        value.wasa_root_secret_action = buffa::MessageField::some(action);
+        let mut mutation = Mutation {
+            index: vec!["wasa_root_secret".to_string(), bot_jid.to_non_ad_string()],
+            operation: wa::syncd_mutation::SyncdOperation::SET,
+            action_value: Some(value),
+        };
+        // `from_full_sync = true`: this is a snapshot replay, not a live push.
+        let outcome = client
+            .dispatch_app_state_mutation(&mut mutation, true, (WAPatchName::RegularHigh, 1, 1, 1))
+            .await;
+        assert_eq!(
+            outcome,
+            AppStateDispatchOutcome::Event("WasaRootSecretStored")
+        );
+
+        let params = client
+            .wasa_params_for_bot(&bot_jid)
+            .await
+            .expect("replayed root secret must be found");
+        assert_eq!(params.root_id, "root-test-1");
+        assert_eq!(params.root_secret, [0x5A; 32]);
+        assert_eq!(params.own_user_jid, "10000000001@lid");
+        assert_eq!(params.bot_user_jid, "155501234567890@bot");
+
+        // The secret must also survive the write-behind buffer into the
+        // store, so a later process (or a lookup after a flush) finds it.
+        client.msg_secret_buffer.wait_flushed().await;
+        let stored = client
+            .persistence_manager
+            .backend()
+            .get_msg_secret("155501234567890@bot", "10000000001@lid", "root-test-1")
+            .await
+            .expect("stored secret must read back");
+        assert_eq!(stored, Some(vec![0x5A; 32]));
+    }
 }

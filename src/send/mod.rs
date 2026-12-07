@@ -9,6 +9,7 @@ use crate::client::Client;
 use crate::types::message::EditAttribute;
 use anyhow::anyhow;
 use log::debug;
+use wacore::appstate::patch_decode::WAPatchName;
 use wacore::libsignal::protocol::SignalProtocolError;
 use wacore::send::{RecipientFanout, StanzaType};
 use wacore::types::jid::JidExt;
@@ -3879,9 +3880,60 @@ impl Client {
 
             // Bot DMs are wrapped in the WASA envelope when the account holds
             // an active root secret for the chat; without one the send goes
-            // out plain (and the server acks but never delivers it), so log
-            // the miss for diagnosis instead of failing the send.
-            let wasa_params = self.wasa_params_for_bot(&to).await;
+            // out plain (and the server acks but never delivers it).
+            //
+            // A session can hold no root secret even though the phone has
+            // one: the secret arrives once, as a `wasa_root_secret`
+            // app-state mutation, and a client running a build without the
+            // handler when it was pushed drops it — the collection version
+            // still advances past it, so incremental syncs never re-deliver
+            // it. Rebuild RegularHigh from its snapshot once, on demand,
+            // before giving up: the snapshot replays every record as a fresh
+            // mutation and the handler stores the secret. If the phone holds
+            // no secret for this bot the rebuild finds nothing and the send
+            // still goes out plain, with the miss logged for diagnosis.
+            // A rebuild costs a snapshot fetch, but only a send that would
+            // otherwise certainly not deliver pays it; once the secret is
+            // recovered later sends skip this entirely.
+            let mut wasa_params = self.wasa_params_for_bot(&to).await;
+            if to.is_bot() && wasa_params.is_none() {
+                log::info!(
+                    target: "Client/Send",
+                    "No WASA root secret for bot {}; re-syncing RegularHigh from its snapshot before sending",
+                    to.observe()
+                );
+                match self
+                    .resync_app_state_collection(WAPatchName::RegularHigh)
+                    .await
+                {
+                    Ok(report) => {
+                        log::info!(
+                            target: "Client/Send",
+                            "RegularHigh snapshot re-sync for bot {} finished: synced={:?} fatal={:?} retryable={:?} skipped={:?}",
+                            to.observe(),
+                            report.synced,
+                            report.fatal,
+                            report.retryable,
+                            report.skipped,
+                        );
+                        wasa_params = self.wasa_params_for_bot(&to).await;
+                        if wasa_params.is_some() {
+                            log::info!(
+                                target: "Client/Send",
+                                "Recovered a WASA root secret for bot {}; sending with the WASA envelope",
+                                to.observe()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            target: "Client/Send",
+                            "RegularHigh snapshot re-sync for bot {} failed ({error}); sending without a WASA root secret",
+                            to.observe()
+                        );
+                    }
+                }
+            }
             if to.is_bot() && wasa_params.is_none() {
                 log::warn!(
                     target: "Client/Send",
