@@ -963,6 +963,28 @@ impl Client {
                 .await;
             candidates.truncate(SWEEP_CANDIDATE_CAP);
 
+            // The archive pool can never offer the chat's WASA root
+            // secret: it lives in the core's msg-secret store, not in
+            // filed raws. A third-party bot backend that provisioned
+            // that root secret may key its replies on it instead of on
+            // a per-message secret its companions never hold — the
+            // anchor's secret is absent from this device, so every
+            // filed candidate fails. Offer it first, ahead of the pool,
+            // so stage 2 (first 49 secrets) tries it too. Only the
+            // count reaches the log; the bytes never do.
+            let wasa_roots: Vec<[u8; 32]> = self
+                .wasa_root_secret_for_chat(&chat_for_lookup)
+                .await
+                .into_iter()
+                .collect();
+            if !wasa_roots.is_empty() {
+                log::info!(
+                    "[msg:{}] msmsg sweep: offering {} WASA root secret(s) as candidates",
+                    info.id,
+                    wasa_roots.len()
+                );
+            }
+
             // Every identity form either side of the context could take:
             // the target sender as `<meta>` echoed it, its LID/PN
             // alternate, and our own two identities outright (the
@@ -1048,9 +1070,11 @@ impl Client {
             sender_variants.retain(|(_, value)| seen.insert(value.clone()));
 
             // Rank 1 is the secret the normal path resolved (retried here
-            // under the wider context matrix); ranks 2.. are the app
+            // under the wider context matrix); rank 2 is the chat's WASA
+            // root secret, if one was offered; ranks 3.. are the app
             // resolver's candidates in the order it offered them.
             let mut sweep_secrets: Vec<&[u8]> = vec![&secret];
+            sweep_secrets.extend(wasa_roots.iter().map(|s| s.as_slice()));
             sweep_secrets.extend(candidates.iter().map(|c| c.as_slice()));
             let mut attempts = 0usize;
             let mut opened: Option<(usize, &'static str, &'static str, &'static str)> = None;
@@ -1105,12 +1129,17 @@ impl Client {
                             for (bot_form, bot) in &bot_variants {
                                 let parts: [&[u8]; 3] =
                                     [msg_id.as_bytes(), sender.as_bytes(), bot.as_bytes()];
-                                let aads: [Vec<u8>; 5] = [
+                                let aads: [Vec<u8>; 6] = [
                                     [msg_id.as_bytes(), &[0u8], bot.as_bytes()].concat(),
                                     [bot.as_bytes(), &[0u8], msg_id.as_bytes()].concat(),
                                     [msg_id.as_bytes(), bot.as_bytes()].concat(),
                                     [bot.as_bytes(), msg_id.as_bytes()].concat(),
                                     Vec::new(),
+                                    // WASA-style AAD: the third component is
+                                    // the sender, not the bot — the layout a
+                                    // backend that answers in the envelope's
+                                    // own direction would use.
+                                    [msg_id.as_bytes(), &[0u8], sender.as_bytes()].concat(),
                                 ];
                                 for (order_idx, order) in orders.iter().enumerate() {
                                     let info: Vec<u8> = order
@@ -1186,6 +1215,21 @@ impl Client {
                         attempts
                     );
                 }
+            }
+            // Ranks: 1 is the resolved secret, 2.. are the WASA root
+            // secret(s), then the filed pool. A root-secret open is the
+            // verdict this variant tests for, so it gets its own line.
+            let opened_rank = opened
+                .map(|(rank, ..)| rank)
+                .or_else(|| opened2.map(|(rank, ..)| rank));
+            if let Some(rank) = opened_rank
+                && rank > 1
+                && rank <= 1 + wasa_roots.len()
+            {
+                log::info!(
+                    "[msg:{}] msmsg sweep opened with a WASA root secret",
+                    info.id
+                );
             }
         }
         let plaintext = match plaintext {
@@ -1361,6 +1405,33 @@ impl Client {
         backend
             .get_msg_secret(chat_for_lookup, &alternate_str, target_id)
             .await
+    }
+
+    /// The chat's current WASA root secret, if the phone provisioned
+    /// one. Root secrets live in the core's msg-secret store keyed by
+    /// (chat, own LID, root id) — never in the app's archive pool — so
+    /// the msmsg sweep cannot offer them unless asked here. A
+    /// third-party bot backend that provisioned the root secret may key
+    /// its replies on it instead of on a per-message secret its
+    /// companions never hold.
+    async fn wasa_root_secret_for_chat(&self, chat: &str) -> Option<[u8; 32]> {
+        let snapshot = self.persistence_manager.get_device_snapshot();
+        let root_id = snapshot.wasa_root_secrets.get(chat)?.clone();
+        let sender = snapshot.lid.clone()?.to_non_ad_string();
+        let secret = match self
+            .msg_secret_buffer
+            .lookup_stored(chat, &sender, &root_id)
+            .map(|stored| stored.secret.into_bytes().to_vec())
+        {
+            Some(secret) => secret,
+            None => self
+                .persistence_manager
+                .backend()
+                .get_msg_secret(chat, &sender, &root_id)
+                .await
+                .ok()??,
+        };
+        secret.try_into().ok()
     }
 
     /// Resolve the parent message's author and `messageSecret` for an OUTGOING
