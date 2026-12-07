@@ -1643,6 +1643,15 @@ impl Client {
             return;
         };
 
+        // A resent message can carry the secret its own add-ons need — the
+        // bot-invocation protocol message this chat's replies anchor to, for
+        // example. The normal inbound lane captures it in
+        // `prepare_shared_inbound_message`, but a PDO recovery bypasses that
+        // lane and dispatches straight to the event bus, so capture here or
+        // the secret is seen and dropped.
+        self.maybe_capture_inbound_msg_secret(&message, &message_info)
+            .await;
+
         let ephemeral_expiration = {
             use wacore::proto_helpers::MessageExt;
             message.get_base_message().get_ephemeral_expiration()
