@@ -191,6 +191,25 @@ pub struct PreparedDmStanza {
     pub message_secret: Option<[u8; crate::reporting_token::MESSAGE_SECRET_SIZE]>,
 }
 
+/// WASA wrapping for a DM to a bot (whatsmeow `encryptWASAMessage`).
+///
+/// When present, the recipient plaintext is replaced by a
+/// `SecretEncryptedMessage` envelope: the whole message (with its
+/// `botMetadata`) AES-256-GCM-encrypted under the bot's WASA root secret,
+/// keyed by the root message id. Own-device copies keep the plain message.
+#[derive(Debug, Clone, Copy)]
+pub struct WasaSendParams<'a> {
+    /// The bot's WASA root secret (32 bytes, from the `wasa_root_secret`
+    /// app-state collection).
+    pub root_secret: &'a [u8; 32],
+    /// The root message id the envelope points at.
+    pub root_id: &'a str,
+    /// Our own user JID in non-AD form (e.g. `123@lid`): the WASA sender.
+    pub own_user_jid: &'a str,
+    /// The bot's JID in non-AD form (e.g. `1807055946647697@bot`).
+    pub bot_user_jid: &'a str,
+}
+
 pub struct DmStanzaRequest<'a> {
     pub own_jid: &'a Jid,
     /// Our own LID, when known. Same value the fan-out was partitioned with, so
@@ -208,6 +227,9 @@ pub struct DmStanzaRequest<'a> {
     /// neither the device list nor its phash is rebuilt here.
     pub devices: &'a ResolvedDmDevices,
     pub pre_encoded: Option<&'a [u8]>,
+    /// WASA envelope for bot DMs. `None` sends the plain message (the
+    /// pre-WASA behaviour).
+    pub wasa: Option<WasaSendParams<'a>>,
 }
 
 #[cfg_attr(
@@ -233,6 +255,7 @@ pub async fn prepare_dm_stanza(
         extra_nodes: extra_stanza_nodes,
         devices: resolved_devices,
         pre_encoded,
+        wasa,
     } = request;
     // Encode the message at most once (reusing the caller's `pre_encoded` bytes when
     // provided) and thread those bytes through both the reporting token
@@ -297,7 +320,7 @@ pub async fn prepare_dm_stanza(
     // go unused, so encode just the recipient. The mci-hoist path re-encodes via
     // `encode_dm_plaintexts` (see `shared_content`).
     let crate::messages::DmPlaintexts {
-        recipient: recipient_plaintext,
+        recipient: mut recipient_plaintext,
         own_devices: own_devices_plaintext,
     } = match &shared_content {
         Some(content) if own_other_devices.is_empty() => crate::messages::DmPlaintexts {
@@ -309,6 +332,35 @@ pub async fn prepare_dm_stanza(
         }
         None => MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid),
     };
+
+    // Bot DMs with a WASA root secret: the recipient copy is the WASA
+    // envelope, not the plain message. The own-device copy stays plain so
+    // companions can display the sent message.
+    if let Some(wasa) = wasa {
+        let (enc_payload, iv) = crate::bot_message::encrypt_wasa_message(
+            &recipient_plaintext,
+            wasa.root_secret,
+            request_id,
+            wasa.own_user_jid,
+            wasa.bot_user_jid,
+        )
+        .map_err(|e| anyhow::anyhow!("WASA encrypt failed: {e}"))?;
+        let mut envelope = wa::Message::default();
+        envelope.secret_encrypted_message = buffa::MessageField::some({
+            let mut proto = wa::message::SecretEncryptedMessage::default();
+            proto.target_message_key = buffa::MessageField::some({
+                let mut key = wa::MessageKey::default();
+                key.remote_jid = Some(wasa.bot_user_jid.to_string());
+                key.from_me = Some(true);
+                key.id = Some(wasa.root_id.to_string());
+                key
+            });
+            proto.enc_payload = Some(enc_payload);
+            proto.enc_iv = Some(iv.to_vec());
+            proto
+        });
+        recipient_plaintext = waproto::codec::message_to_vec(&envelope);
+    }
 
     let mut participant_nodes = Vec::with_capacity(total_devices);
     let mut includes_prekey_message = false;

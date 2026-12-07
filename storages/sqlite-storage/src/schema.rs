@@ -88,6 +88,7 @@ diesel::table! {
         read_receipts_disabled -> Bool,
         server_client_expiration -> Nullable<Text>,
         status_privacy -> Nullable<Binary>,
+        wasa_root_secrets -> Nullable<Text>,
         mobile_session_binding -> Nullable<Binary>,
     }
 }

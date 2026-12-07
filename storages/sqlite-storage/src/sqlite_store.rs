@@ -108,6 +108,8 @@ struct DeviceRow {
     read_receipts_disabled: bool,
     server_client_expiration: Option<String>,
     status_privacy: Option<Vec<u8>>,
+    /// JSON map of bot chat JID -> active WASA root secret id.
+    wasa_root_secrets: Option<String>,
     #[diesel(
         select_expression = crate::bounded_mobile_binding::GuardedMobileBindingExpression,
         select_expression_type = crate::bounded_mobile_binding::GuardedMobileBindingExpression
@@ -175,6 +177,7 @@ struct FreshDeviceRow {
     read_receipts_disabled: bool,
     server_client_expiration: Option<String>,
     status_privacy: Option<Vec<u8>>,
+    wasa_root_secrets: Option<String>,
     mobile_session_binding: Option<Vec<u8>>,
 }
 
@@ -218,6 +221,10 @@ impl FreshDeviceRow {
                 .transpose()
                 .map_err(|e| StoreError::Serialization(Box::new(e)))?,
             status_privacy: None,
+            wasa_root_secrets: Some(
+                serde_json::to_string(&device.wasa_root_secrets)
+                    .map_err(|e| StoreError::Serialization(Box::new(e)))?,
+            ),
         })
     }
 
@@ -1845,6 +1852,13 @@ impl SqliteStore {
             .as_ref()
             .and_then(|v| serde_json::to_string(v).ok())
             .map(Arc::from);
+        // JSON rather than a column per bot: the map is tiny and nothing
+        // queries by chat. An undecodable value degrades to empty (the next
+        // app-state sync restates the active root id).
+        let wasa_root_secrets: Option<Arc<str>> =
+            serde_json::to_string(&device_data.wasa_root_secrets)
+                .ok()
+                .map(Arc::from);
         let next_pre_key_id = device_data.next_pre_key_id as i32;
         let first_unupload_pre_key_id = device_data.first_unupload_pre_key_id as i32;
         let server_has_prekeys = device_data.server_has_prekeys;
@@ -1890,6 +1904,7 @@ impl SqliteStore {
             let edge_routing_info = edge_routing_info.clone();
             let props_hash = props_hash.clone();
             let server_client_expiration = server_client_expiration.clone();
+            let wasa_root_secrets = wasa_root_secrets.clone();
             let nct_salt = nct_salt.clone();
             let mobile_session_binding = mobile_session_binding.clone();
             let status_privacy = status_privacy.clone();
@@ -1930,6 +1945,7 @@ impl SqliteStore {
                         device::last_signed_pre_key_rotation_ms.eq(last_signed_pre_key_rotation_ms),
                         device::read_receipts_disabled.eq(read_receipts_disabled),
                         device::server_client_expiration.eq(server_client_expiration.as_deref()),
+                        device::wasa_root_secrets.eq(wasa_root_secrets.as_deref()),
                     ))
                     .on_conflict(device::id)
                     .do_update()
@@ -1968,6 +1984,7 @@ impl SqliteStore {
                         device::read_receipts_disabled.eq(excluded(device::read_receipts_disabled)),
                         device::server_client_expiration
                             .eq(excluded(device::server_client_expiration)),
+                        device::wasa_root_secrets.eq(excluded(device::wasa_root_secrets)),
                     ))
                     .execute(conn)
                     .map(|_| ())
@@ -2307,6 +2324,11 @@ impl SqliteStore {
                 server_has_prekeys: row.server_has_prekeys,
                 nct_salt: row.nct_salt,
                 nct_salt_sync_seen: false,
+                wasa_root_secrets: row
+                    .wasa_root_secrets
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str(json).ok())
+                    .unwrap_or_default(),
                 status_privacy: row.status_privacy.as_deref().and_then(|bytes| {
                     match wacore::store::device::status_privacy_serde::from_bytes(bytes) {
                         Ok(action) => Some(Arc::new(action)),

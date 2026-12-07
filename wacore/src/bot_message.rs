@@ -224,6 +224,61 @@ pub fn encrypt_bot_message(
     Ok((payload, iv))
 }
 
+/// The `botMetadata.personaId` a DM to a bot must carry (whatsmeow
+/// `SendMessage`; WA Web `C33473Ehf` builds it from the bot's profile
+/// record as `botFbid + "$" + personaNumericId`).
+///
+/// Muse (Hatch, `1807055946647697@bot`) uses persona `1`, so its id is
+/// `"1807055946647697$1"`. Other bots use their profile's persona number —
+/// Meta AI's, for example, is `"867051314767696$760019659443059"` — which
+/// this client does not fetch on the send path, so non-Muse bots fall back
+/// to `"<bot>$1"`: the Hatch-family construction, correct for Muse and
+/// best-effort elsewhere.
+pub fn bot_persona_id(bot_user: &str) -> String {
+    format!("{bot_user}$1")
+}
+
+/// Outbound WASA encryption for messages sent TO a bot (whatsmeow
+/// `encryptWASAMessage`, WA Web `WAWebBotMessageSecret.encryptWasaMessage`).
+///
+/// Same two-pass HKDF as [`decrypt_bot_message`], but the direction is
+/// reversed: the secret is the bot's WASA *root* secret (from the
+/// `wasa_root_secret` app-state collection), and the AAD's third component
+/// is the SENDER — our own user JID — because we are the author of the
+/// WASA envelope. The per-message key info is `msg_id || own_user_jid ||
+/// bot_user_jid`, identical in both directions.
+///
+/// Returns `(ciphertext_with_tag, iv)`.
+pub fn encrypt_wasa_message(
+    plaintext: &[u8],
+    root_secret: &[u8],
+    msg_id: &str,
+    own_user_jid: &str,
+    bot_user_jid: &str,
+) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE])> {
+    use rand::Rng;
+    let base = derive_base_bot_key(root_secret)?;
+    let ctx = BotMessageContext {
+        msg_id,
+        target_sender_user_jid: own_user_jid,
+        bot_user_jid,
+    };
+    let key = derive_per_message_key(&base, &ctx);
+    // AAD = msg_id || 0x00 || sender (us), NOT the bot: the decrypt side
+    // builds it from the envelope author's JID.
+    let mut aad = Vec::with_capacity(msg_id.len() + 1 + own_user_jid.len());
+    aad.extend_from_slice(msg_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(own_user_jid.as_bytes());
+
+    let mut iv = [0u8; GCM_IV_SIZE];
+    rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
+    let mut payload = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
+    aes_256_gcm_encrypt(&key, &iv, &aad, plaintext, &mut payload)
+        .map_err(|e| anyhow!("AES-GCM encrypt failed: {e}"))?;
+    Ok((payload, iv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +464,49 @@ mod tests {
         // Correct context succeeds.
         let got = decrypt_bot_message(&secret, &iv, &payload, &ctx).unwrap();
         assert_eq!(got, plaintext);
+    }
+
+    /// The outbound WASA envelope must decrypt under whatsmeow's
+    /// `encryptWASAMessage` layout: per-message key info =
+    /// `msgID || own_user_jid || bot_user_jid`, AAD =
+    /// `msgID || 0x00 || own_user_jid` (the SENDER, not the bot — the
+    /// inbound layout uses the bot there because the bot is the author).
+    #[test]
+    fn wasa_encrypt_matches_whatsmeow_layout() {
+        let root_secret = vec_secret(0xAB);
+        let msg_id = "3EB0WASA000000001";
+        let own = "123456789012345@lid";
+        let bot = "1807055946647697@bot";
+        let plaintext = b"prueba zapfast";
+        let (payload, iv) = encrypt_wasa_message(plaintext, &root_secret, msg_id, own, bot)
+            .expect("WASA encrypt must succeed");
+        // Decrypt with the whatsmeow layout spelled out explicitly.
+        let mut info = Vec::new();
+        info.extend_from_slice(msg_id.as_bytes());
+        info.extend_from_slice(own.as_bytes());
+        info.extend_from_slice(bot.as_bytes());
+        let mut aad = Vec::new();
+        aad.extend_from_slice(msg_id.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(own.as_bytes());
+        let got = decrypt_bot_message_with_info(&root_secret, &iv, &payload, &info, &aad)
+            .expect("WASA payload must decrypt under the whatsmeow layout");
+        assert_eq!(got, plaintext);
+        // The inbound layout (AAD third component = bot) must NOT open an
+        // outbound envelope: that is exactly the direction mix-up to guard.
+        let ctx = BotMessageContext {
+            msg_id,
+            target_sender_user_jid: own,
+            bot_user_jid: bot,
+        };
+        assert!(
+            decrypt_bot_message(&root_secret, &iv, &payload, &ctx).is_err(),
+            "outbound WASA must not decrypt under the inbound AAD layout"
+        );
+    }
+
+    #[test]
+    fn bot_persona_id_is_bot_id_plus_one() {
+        assert_eq!(bot_persona_id("1807055946647697"), "1807055946647697$1");
     }
 }

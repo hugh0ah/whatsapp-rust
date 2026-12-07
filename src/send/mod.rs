@@ -1481,6 +1481,26 @@ pub(crate) fn build_edit_message(
     }
 }
 
+/// Owned WASA parameters for a DM to a bot; borrowed into
+/// [`wacore::send::WasaSendParams`] at the stanza-preparation call site.
+pub(crate) struct WasaSendParamsOwned {
+    pub root_secret: [u8; 32],
+    pub root_id: String,
+    pub own_user_jid: String,
+    pub bot_user_jid: String,
+}
+
+impl WasaSendParamsOwned {
+    pub(crate) fn as_borrowed(&self) -> wacore::send::WasaSendParams<'_> {
+        wacore::send::WasaSendParams {
+            root_secret: &self.root_secret,
+            root_id: &self.root_id,
+            own_user_jid: &self.own_user_jid,
+            bot_user_jid: &self.bot_user_jid,
+        }
+    }
+}
+
 impl Client {
     /// Canonical send entry point. All content shortcuts use this implementation.
     ///
@@ -1687,6 +1707,26 @@ impl Client {
 
         let (edit, inferred_meta) = infer_stanza_metadata(&message);
         let biz = infer_biz_node(&message, sent_at.unix_secs_u64());
+
+        // Bot DMs carry `messageContextInfo.botMetadata` so the bot backend
+        // accepts the message as an invocation: without a persona id the
+        // server acks the stanza but never delivers it (single tick forever).
+        // The WASA envelope itself is applied later, in the DM branch, once
+        // the final recipient plaintext (with its reporting-token context) is
+        // known.
+        if to.is_bot() {
+            let persona_id = wacore::bot_message::bot_persona_id(&to.user);
+            let msg = std::sync::Arc::make_mut(&mut message);
+            let mci = msg.message_context_info.get_or_insert_default();
+            let bot_meta = mci.bot_metadata.get_or_insert_default();
+            if bot_meta.persona_id.is_none() {
+                bot_meta.persona_id = Some(persona_id);
+            }
+            if bot_meta.capability_metadata.is_unset() {
+                bot_meta.capability_metadata =
+                    buffa::MessageField::some(wa::BotCapabilityMetadata::default());
+            }
+        }
 
         let extra_nodes =
             build_extra_stanza_nodes(&to, inferred_meta, biz, options.extra_stanza_nodes)?;
@@ -3837,6 +3877,19 @@ impl Client {
 
             let session_guards = self.session_guards_for(addressing.lock_keys()).await;
 
+            // Bot DMs are wrapped in the WASA envelope when the account holds
+            // an active root secret for the chat; without one the send goes
+            // out plain (and the server acks but never delivers it), so log
+            // the miss for diagnosis instead of failing the send.
+            let wasa_params = self.wasa_params_for_bot(&to).await;
+            if to.is_bot() && wasa_params.is_none() {
+                log::warn!(
+                    target: "Client/Send",
+                    "Sending to bot {} without a WASA root secret; the server will ack but never deliver it",
+                    to.observe()
+                );
+            }
+
             let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
 
             let mut stores = store_adapter.as_signal_stores();
@@ -3856,6 +3909,7 @@ impl Client {
                     extra_nodes: &extra_stanza_nodes,
                     devices: &dm_devices,
                     pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                    wasa: wasa_params.as_ref().map(WasaSendParamsOwned::as_borrowed),
                 },
             )
             .await?;
@@ -4023,6 +4077,7 @@ impl Client {
                 extra_nodes: &[],
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                wasa: None,
             },
         )
         .await?;
@@ -4116,6 +4171,44 @@ impl Client {
         } else {
             self.pn()
         }
+    }
+
+    /// Resolve the WASA parameters for a DM to a bot, when the account holds
+    /// an active WASA root secret for that chat (synced from the phone via
+    /// the `wasa_root_secret` app-state collection). `None` means "send as
+    /// today": plain message, no envelope — the server acks it but never
+    /// delivers it, so the caller logs the miss rather than failing the send.
+    pub(crate) async fn wasa_params_for_bot(&self, to: &Jid) -> Option<WasaSendParamsOwned> {
+        if !to.is_bot() {
+            return None;
+        }
+        let snapshot = self.persistence_manager.get_device_snapshot();
+        let chat = to.to_non_ad_string();
+        let root_id = snapshot.wasa_root_secrets.get(&chat)?.clone();
+        let own_lid = snapshot.lid.clone()?;
+        let sender = own_lid.to_non_ad_string();
+        // Write-behind buffer first (a root secret synced moments ago may
+        // not have flushed yet), then the store.
+        let secret = match self
+            .msg_secret_buffer
+            .lookup_stored(&chat, &sender, &root_id)
+            .map(|stored| stored.secret.into_bytes().to_vec())
+        {
+            Some(secret) => secret,
+            None => self
+                .persistence_manager
+                .backend()
+                .get_msg_secret(&chat, &sender, &root_id)
+                .await
+                .ok()??,
+        };
+        let root_secret: [u8; 32] = secret.try_into().ok()?;
+        Some(WasaSendParamsOwned {
+            root_secret,
+            root_id,
+            own_user_jid: sender,
+            bot_user_jid: chat,
+        })
     }
 
     /// Build sorted, deduplicated per-device session lock keys.
@@ -9733,6 +9826,57 @@ mod tests {
                 .map(|j| j.to_non_ad_string()),
             Some("5511000000001@s.whatsapp.net".to_string()),
         );
+    }
+
+    /// WASA parameters resolve only when the device holds both the active
+    /// root id for the bot chat and the root secret bytes under
+    /// (chat = bot, sender = own LID, id = root id); anything missing means
+    /// "send plain", never a failure.
+    #[tokio::test]
+    async fn wasa_params_resolve_for_bot_with_root_secret() {
+        let client = crate::test_utils::create_test_client_with_name("wasa_params").await;
+        seed_pn_and_lid(
+            &client,
+            "5511000000001:0@s.whatsapp.net",
+            "999888777666555:0@lid",
+        )
+        .await;
+        let bot_chat: Jid = "1807055946647697@bot".parse().unwrap();
+        let own_lid: Jid = "999888777666555:0@lid".parse().unwrap();
+        // No root id recorded yet: no WASA params.
+        assert!(client.wasa_params_for_bot(&bot_chat).await.is_none());
+        // Record the active root id, but no secret bytes yet: still none.
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetWasaRootSecret {
+                chat: "1807055946647697@bot".to_string(),
+                root_id: "ROOTID000000000001".to_string(),
+            })
+            .await;
+        assert!(client.wasa_params_for_bot(&bot_chat).await.is_none());
+        // Store the root secret bytes; now the params resolve.
+        let root_secret = [0xABu8; 32];
+        client
+            .persist_outbound_msg_secret(
+                &bot_chat,
+                &own_lid,
+                "ROOTID000000000001",
+                &root_secret,
+                wacore::msg_secret::RetentionClass::Bot,
+                SendInstant::now(),
+            )
+            .await;
+        let params = client
+            .wasa_params_for_bot(&bot_chat)
+            .await
+            .expect("WASA params must resolve once id + secret are stored");
+        assert_eq!(params.root_secret, root_secret);
+        assert_eq!(params.root_id, "ROOTID000000000001");
+        assert_eq!(params.own_user_jid, "999888777666555@lid");
+        assert_eq!(params.bot_user_jid, "1807055946647697@bot");
+        // A non-bot chat never gets WASA params.
+        let pn_chat: Jid = "5511777776666@s.whatsapp.net".parse().unwrap();
+        assert!(client.wasa_params_for_bot(&pn_chat).await.is_none());
     }
 
     /// Regression for Codex P2 (LID-mode group bot replies): the persisted

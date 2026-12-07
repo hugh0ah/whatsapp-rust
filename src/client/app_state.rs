@@ -4444,6 +4444,89 @@ impl Client {
             return report("nct_salt", m, outcome, effect_detail);
         }
 
+        // WASA root secrets — the per-bot keys outgoing messages to a bot are
+        // wrapped in (whatsmeow `encryptWASAMessage`). Source: WAWebWASARootSecretSync,
+        // syncd collection RegularHigh, action "wasa_root_secret", index
+        // ["wasa_root_secret", <bot chat JID>]. The phone provisions the
+        // secrets and syncs them to companions; this client only stores them:
+        // each entry lands in the message-secret store keyed by
+        // (chat = bot JID, sender = own LID, id = entry id) with no expiry,
+        // and the ACTIVE entry with the highest epoch becomes the chat's
+        // current root id on the device. Only counts reach the log; the
+        // secret bytes never do.
+        if m.index[0] == "wasa_root_secret" {
+            let outcome = if m.operation == wa::syncd_mutation::SyncdOperation::Remove {
+                AppStateDispatchOutcome::Skipped("remove")
+            } else if m.index.len() < 2 {
+                AppStateDispatchOutcome::Malformed("WasaRootSecretStored")
+            } else if let Ok(bot_jid) = m.index[1].parse::<Jid>()
+                && let Some(val) = &m.action_value
+                && let Some(action) = val.wasa_root_secret_action.as_option()
+            {
+                let own_lid = self.persistence_manager.get_device_snapshot().lid.clone();
+                let Some(own_lid) = own_lid else {
+                    return report(
+                        "wasa_root_secret",
+                        m,
+                        AppStateDispatchOutcome::Skipped("no-own-lid"),
+                        effect_detail,
+                    );
+                };
+                let mut stored = 0usize;
+                let mut active: Option<(i64, String)> = None;
+                for entry in &action.secrets {
+                    let Some(id) = entry.id.as_deref().filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    let Some(secret) = entry.root_secret.as_deref() else {
+                        continue;
+                    };
+                    let Ok(secret): Result<[u8; 32], _> = secret.try_into() else {
+                        warn!(
+                            target: "Client/AppState",
+                            "wasa_root_secret entry for {} has a {}-byte secret, ignoring",
+                            bot_jid.observe(),
+                            secret.len()
+                        );
+                        continue;
+                    };
+                    let entry_row = wacore::store::traits::MsgSecretEntry::new(
+                        &bot_jid, &own_lid, id, secret, 0, 0,
+                    );
+                    self.msg_secret_buffer.queue_one(entry_row).await;
+                    stored += 1;
+                    if entry.status
+                        == Some(
+                            wa::sync_action_value::wasa_root_secret_action::root_secret_entry::Status::ACTIVE,
+                        )
+                        && let Some(epoch) = entry.epoch
+                        && active.as_ref().is_none_or(|(best, _)| epoch > *best)
+                    {
+                        active = Some((epoch, id.to_string()));
+                    }
+                }
+                if let Some((_, root_id)) = active {
+                    Box::pin(self.persistence_manager.process_command(
+                        DeviceCommand::SetWasaRootSecret {
+                            chat: bot_jid.to_non_ad_arc_str().to_string(),
+                            root_id,
+                        },
+                    ))
+                    .await;
+                }
+                debug!(
+                    target: "Client/AppState",
+                    "Stored {stored} WASA root secret(s) for {}",
+                    bot_jid.observe()
+                );
+                AppStateDispatchOutcome::Event("WasaRootSecretStored")
+            } else {
+                // Warned once centrally by `report` (Malformed authority).
+                AppStateDispatchOutcome::Malformed("WasaRootSecretStored")
+            };
+            return report("wasa_root_secret", m, outcome, effect_detail);
+        }
+
         // Delegate chat-related mutations (mute, pin, archive, star, contact, etc.).
         // Runs before the Set-only gate below because contact deletion arrives as
         // a `Remove`; the handler claims nothing else on that operation.

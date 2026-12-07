@@ -34,6 +34,14 @@ pub enum DeviceCommand {
     SetAdvSecretKey([u8; 32]),
     SetNctSalt(Option<Vec<u8>>),
     SetNctSaltFromHistorySync(Vec<u8>),
+    /// Record the ACTIVE WASA root secret id for one bot chat (bot JID
+    /// string -> root message id), from the `wasa_root_secret` app-state
+    /// collection. The secret bytes live in the message-secret store; this
+    /// only records which entry a send must use.
+    SetWasaRootSecret {
+        chat: String,
+        root_id: String,
+    },
     SetStatusPrivacy(wa::sync_action_value::StatusPrivacyAction),
     /// Cache the server cert chain extracted from a successful XX (or
     /// XX-fallback) handshake. Enables Noise IK on the next connect.
@@ -100,6 +108,12 @@ impl std::fmt::Debug for DeviceCommand {
             Self::SetNctSaltFromHistorySync(v) => {
                 f.debug_tuple("SetNctSaltFromHistorySync").field(v).finish()
             }
+            // Redact the root id: it is key-adjacent material, only the chat
+            // it belongs to is logged.
+            Self::SetWasaRootSecret { chat, .. } => f
+                .debug_struct("SetWasaRootSecret")
+                .field("chat", chat)
+                .finish_non_exhaustive(),
             Self::SetStatusPrivacy(_) => f.write_str("SetStatusPrivacy(..)"),
             Self::SetServerCertChain(v) => f.debug_tuple("SetServerCertChain").field(v).finish(),
             Self::ClearServerCertChain => f.write_str("ClearServerCertChain"),
@@ -197,6 +211,9 @@ fn apply_command_with_clock(
             if !salt.is_empty() && !device.nct_salt_sync_seen && device.nct_salt.is_none() {
                 device.nct_salt = Some(salt);
             }
+        }
+        DeviceCommand::SetWasaRootSecret { chat, root_id } => {
+            device.wasa_root_secrets.insert(chat, root_id);
         }
         DeviceCommand::SetStatusPrivacy(action) => {
             device.status_privacy = Some(std::sync::Arc::new(action));

@@ -616,6 +616,7 @@ fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
         | DeviceCommand::SetAdvSecretKey(_)
         | DeviceCommand::SetNctSalt(_)
         | DeviceCommand::SetNctSaltFromHistorySync(_)
+        | DeviceCommand::SetWasaRootSecret { .. }
         | DeviceCommand::SetStatusPrivacy(_)
         | DeviceCommand::SetServerCertChain(_)
         | DeviceCommand::ClearServerCertChain

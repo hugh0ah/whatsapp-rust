@@ -386,6 +386,13 @@ pub struct Device {
     /// NCT salt provisioned by the server via app state sync or history sync.
     #[serde(default)]
     pub nct_salt: Option<Vec<u8>>,
+    /// Active WASA root secret id per bot chat (bot JID string ->
+    /// root message id), from the `wasa_root_secret` app-state collection.
+    /// The secret bytes themselves live in the message-secret store under
+    /// (chat = bot JID, sender = own LID, id = root id); this map only
+    /// records which entry is ACTIVE, so a send can find its key.
+    #[serde(default)]
+    pub wasa_root_secrets: std::collections::HashMap<String, String>,
     /// Runtime-only marker that an authoritative nct_salt_sync mutation was seen.
     /// This prevents stale history sync data from resurrecting a cleared salt.
     #[serde(skip)]
@@ -644,6 +651,7 @@ impl Device {
             server_has_prekeys: false,
             nct_salt: None,
             nct_salt_sync_seen: false,
+            wasa_root_secrets: std::collections::HashMap::new(),
             status_privacy: None,
             server_cert_chain: None,
             login_counter: 0,
@@ -803,6 +811,7 @@ impl Device {
             server_has_prekeys: false,
             nct_salt: None,
             nct_salt_sync_seen: false,
+            wasa_root_secrets: std::collections::HashMap::new(),
             status_privacy: None,
             server_cert_chain: None,
             login_counter: 0,
