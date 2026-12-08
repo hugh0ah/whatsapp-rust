@@ -710,6 +710,7 @@ impl Client {
         };
 
         info!(
+            target: "Client/Message",
             "Sending PDO placeholder resend request for message {} from {} in {} to {}",
             info.id,
             info.source.sender.observe(),
@@ -773,7 +774,11 @@ impl Client {
 
         memo.outcome
             .store(PDO_SENT, std::sync::atomic::Ordering::Release);
-        debug!("PDO request sent successfully for message {}", info.id);
+        info!(
+            target: "Client/Message",
+            "PDO request sent successfully for message {}",
+            info.id
+        );
         self.pdo_requested
             .upsert_with_by_ref(
                 &gate_key,
@@ -839,6 +844,7 @@ impl Client {
         );
 
         info!(
+            target: "Client/Message",
             "Sending PDO history sync on-demand request for chat {} (count={}) to {}",
             chat_jid.observe(),
             count,
@@ -1617,6 +1623,7 @@ impl Client {
             .unwrap_or(0);
 
         info!(
+            target: "Client/Message",
             "Received PDO placeholder response for message {} (took {}ms)",
             msg_id, elapsed
         );
@@ -1639,7 +1646,10 @@ impl Client {
         let Some(message) = web_msg_info.message.take() else {
             // Expected when the phone could not decrypt the message either;
             // WA Web only counts this outcome in telemetry, with no warning.
-            info!("PDO response WebMessageInfo missing message content");
+            info!(
+                target: "Client/Message",
+                "PDO response WebMessageInfo missing message content"
+            );
             return;
         };
 

@@ -696,6 +696,7 @@ impl Client {
 
             if unrecoverable {
                 log::info!(
+                    target: "Client/Message",
                     "[msg:{}] Message has unrecoverable <unavailable> child (type: {:?}); \
                      skipping futile PDO placeholder-resend and acking directly",
                     ObservedId::new(info.id.as_str()),
@@ -703,6 +704,7 @@ impl Client {
                 );
             } else {
                 log::info!(
+                    target: "Client/Message",
                     "[msg:{}] Message has <unavailable> child (type: {:?}), requesting from phone via PDO",
                     ObservedId::new(info.id.as_str()),
                     unavailable_type,
