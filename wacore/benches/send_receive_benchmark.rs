@@ -957,6 +957,7 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
         DmStanzaRequest {
             own_jid: &own_jid,
             own_lid: None,
+            reporting_sender: None,
             account: Some(&d.account),
             to: &d.to_jid,
             message: &d.msg,
@@ -965,6 +966,7 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             extra_nodes: &[],
             devices: &d.devices,
             pre_encoded: None,
+            wasa: None,
         },
     ))
     .unwrap();
@@ -1016,6 +1018,7 @@ fn bench_pairwise_retry(bencher: divan::Bencher, view_once: bool) {
                     account: Some(&data.account),
                     edit: None,
                     pre_encoded: None,
+                    wasa: None,
                 },
             ))
             .expect("synthetic acknowledged session must prepare a retry stanza");

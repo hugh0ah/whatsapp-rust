@@ -216,6 +216,10 @@ pub struct DmStanzaRequest<'a> {
     /// the self-chat check below classifies the destination exactly the way
     /// `partition_dm_devices` classified its devices.
     pub own_lid: Option<&'a Jid>,
+    /// Identity the reporting token is derived under. Bots are addressed
+    /// under our LID (whatsmeow `SendMessage` switches `ownID` to the LID
+    /// for `@bot`); `None` keeps `own_jid` (the PN) as today.
+    pub reporting_sender: Option<&'a Jid>,
     pub account: Option<&'a wa::ADVSignedDeviceIdentity>,
     pub to: &'a Jid,
     pub message: &'a wa::Message,
@@ -230,6 +234,79 @@ pub struct DmStanzaRequest<'a> {
     /// WASA envelope for bot DMs. `None` sends the plain message (the
     /// pre-WASA behaviour).
     pub wasa: Option<WasaSendParams<'a>>,
+}
+
+/// Build the WASA `SecretEncryptedMessage` envelope bytes for a DM to a bot.
+///
+/// Mirrors whatsmeow `encryptWASAMessage` (msgsecret.go): the inner message
+/// is the marshalled `Message` — with its `botMetadata` (persona id plus an
+/// empty `capability_metadata`, as whatsmeow sets on its clone) and, when
+/// present, the reporting-token context — with NO Signal padding. The bot
+/// parses the decrypted bytes as a strict `Message` protobuf, and the
+/// trailing pad bytes the old path left on made it discard the message
+/// (the server still acked the stanza, so the send looked fine locally).
+///
+/// `reporting_context` is the reporting-token `MessageContextInfo`
+/// (message_secret + version) from the send path; retries carry none, since
+/// no `<reporting>` node goes out on a retry stanza.
+pub(crate) fn wasa_envelope_bytes(
+    message: &wa::Message,
+    reporting_context: Option<&wa::MessageContextInfo>,
+    wasa: WasaSendParams<'_>,
+    message_id: &str,
+) -> Result<Vec<u8>> {
+    let mut inner = message.clone();
+    {
+        let mci = inner.message_context_info.get_or_insert_default();
+        if let Some(extra) = reporting_context {
+            // Same merge the wire decoder performs (later set fields win),
+            // as `encode_dm_plaintexts` does for the padded plaintext.
+            waproto::codec::message_context_info_merge(
+                mci,
+                &waproto::codec::message_context_info_to_vec(extra),
+            )
+            .context("merging reporting context into WASA plaintext")?;
+        }
+        let bot_meta = mci.bot_metadata.get_or_insert_default();
+        if bot_meta.persona_id.is_none() {
+            bot_meta.persona_id = Some(crate::bot_message::bot_persona_id(
+                wasa.bot_user_jid
+                    .strip_suffix("@bot")
+                    .unwrap_or(wasa.bot_user_jid),
+            ));
+        }
+        // whatsmeow sets an (empty) capability_metadata on the WASA clone;
+        // the outer message deliberately carries none (see `send_message`).
+        if bot_meta.capability_metadata.is_unset() {
+            bot_meta.capability_metadata =
+                buffa::MessageField::some(wa::BotCapabilityMetadata::default());
+        }
+    }
+    // No padding here: this is a protobuf, not a Signal plaintext.
+    let plaintext = waproto::codec::message_to_vec(&inner);
+    let (enc_payload, iv) = crate::bot_message::encrypt_wasa_message(
+        &plaintext,
+        wasa.root_secret,
+        message_id,
+        wasa.own_user_jid,
+        wasa.bot_user_jid,
+    )
+    .map_err(|e| anyhow::anyhow!("WASA encrypt failed: {e}"))?;
+    let mut envelope = wa::Message::default();
+    envelope.secret_encrypted_message = buffa::MessageField::some({
+        let mut proto = wa::message::SecretEncryptedMessage::default();
+        proto.target_message_key = buffa::MessageField::some({
+            let mut key = wa::MessageKey::default();
+            key.remote_jid = Some(wasa.bot_user_jid.to_string());
+            key.from_me = Some(true);
+            key.id = Some(wasa.root_id.to_string());
+            key
+        });
+        proto.enc_payload = Some(enc_payload);
+        proto.enc_iv = Some(iv.to_vec());
+        proto
+    });
+    Ok(waproto::codec::message_to_vec(&envelope))
 }
 
 #[cfg_attr(
@@ -247,6 +324,7 @@ pub async fn prepare_dm_stanza(
     let DmStanzaRequest {
         own_jid,
         own_lid,
+        reporting_sender,
         account,
         to: to_jid,
         message,
@@ -277,16 +355,25 @@ pub async fn prepare_dm_stanza(
     // from the message's existing messageSecret (`p ?? e.messageSecret`), and a poll's
     // creator must keep the secret that ends up on the wire to decrypt later votes.
     let existing_secret = crate::reporting_token::extract_message_secret(message);
+    // The token's sender is the identity the message is addressed under:
+    // our LID for bots, the PN otherwise (see `reporting_sender`).
+    let reporting_sender = reporting_sender.unwrap_or(own_jid);
     let reporting_result = match &shared_content {
         Some(content) => generate_reporting_token_from_encoded(
             message,
             content,
             request_id,
-            own_jid,
+            reporting_sender,
             to_jid,
             existing_secret,
         ),
-        None => generate_reporting_token(message, request_id, own_jid, to_jid, existing_secret),
+        None => generate_reporting_token(
+            message,
+            request_id,
+            reporting_sender,
+            to_jid,
+            existing_secret,
+        ),
     };
 
     // The reporting token's MessageContextInfo (message_secret + version) is spliced
@@ -335,31 +422,13 @@ pub async fn prepare_dm_stanza(
 
     // Bot DMs with a WASA root secret: the recipient copy is the WASA
     // envelope, not the plain message. The own-device copy stays plain so
-    // companions can display the sent message.
+    // companions can display the sent message. The envelope wraps the
+    // unpadded message (see `wasa_envelope_bytes`): encrypting the padded
+    // recipient plaintext left Signal pad bytes inside the envelope, which
+    // the bot's strict protobuf parse rejects.
     if let Some(wasa) = wasa {
-        let (enc_payload, iv) = crate::bot_message::encrypt_wasa_message(
-            &recipient_plaintext,
-            wasa.root_secret,
-            request_id,
-            wasa.own_user_jid,
-            wasa.bot_user_jid,
-        )
-        .map_err(|e| anyhow::anyhow!("WASA encrypt failed: {e}"))?;
-        let mut envelope = wa::Message::default();
-        envelope.secret_encrypted_message = buffa::MessageField::some({
-            let mut proto = wa::message::SecretEncryptedMessage::default();
-            proto.target_message_key = buffa::MessageField::some({
-                let mut key = wa::MessageKey::default();
-                key.remote_jid = Some(wasa.bot_user_jid.to_string());
-                key.from_me = Some(true);
-                key.id = Some(wasa.root_id.to_string());
-                key
-            });
-            proto.enc_payload = Some(enc_payload);
-            proto.enc_iv = Some(iv.to_vec());
-            proto
-        });
-        recipient_plaintext = waproto::codec::message_to_vec(&envelope);
+        recipient_plaintext =
+            wasa_envelope_bytes(message, extra_context.as_ref(), wasa, request_id)?;
     }
 
     let mut participant_nodes = Vec::with_capacity(total_devices);
@@ -571,6 +640,11 @@ pub struct PairwiseRetryRequest<'a> {
     /// encoded it for persistence or another stanza. Reusing them avoids a
     /// second tree walk and allocation before padding.
     pub pre_encoded: Option<&'a [u8]>,
+    /// WASA envelope for a retry to a bot. Without it the retry resends the
+    /// plain message, which the server acks but the bot never reads — the
+    /// same failure the first send had before WASA. Retries carry no
+    /// reporting context (no `<reporting>` node goes out on a retry stanza).
+    pub wasa: Option<WasaSendParams<'a>>,
 }
 
 #[inline]
@@ -672,6 +746,7 @@ where
         account,
         edit,
         pre_encoded,
+        wasa,
     } = request;
     if message_id.is_empty() {
         bail!("retry message ID must not be empty");
@@ -684,9 +759,18 @@ where
     }
     validate_pairwise_retry_route(&destination, &encryption_jid)?;
 
-    let plaintext = match pre_encoded {
-        Some(content) => MessageUtils::pad_with_context_from_encoded(content, None),
-        None => MessageUtils::encode_and_pad(message),
+    // A retry to a bot wraps the same unpadded WASA envelope as the first
+    // send; only the envelope bytes (already a complete protobuf) take the
+    // Signal padding below, never the message inside it.
+    let plaintext = match wasa {
+        Some(wasa) => {
+            let envelope = wasa_envelope_bytes(message, None, wasa, &message_id)?;
+            MessageUtils::pad_message_v2(envelope)
+        }
+        None => match pre_encoded {
+            Some(content) => MessageUtils::pad_with_context_from_encoded(content, None),
+            None => MessageUtils::encode_and_pad(message),
+        },
     };
     let signal_address = encryption_jid.to_protocol_address();
 
@@ -822,5 +906,172 @@ mod partition_tests {
                 .all(|device| device.user == "987654321")
         );
         assert_eq!(partitioned.own_other_devices()[0].device, 0);
+    }
+}
+
+#[cfg(test)]
+mod wasa_tests {
+    use super::*;
+
+    fn bot_dm_message() -> wa::Message {
+        let mut message = wa::Message::default();
+        message.conversation = Some("prueba zapfast".to_string());
+        let mci = message.message_context_info.get_or_insert_default();
+        let bot_meta = mci.bot_metadata.get_or_insert_default();
+        bot_meta.persona_id = Some("1807055946647697$1".to_string());
+        message
+    }
+
+    fn reporting_context() -> wa::MessageContextInfo {
+        let mut ctx = wa::MessageContextInfo::default();
+        ctx.message_secret = Some(vec![0x42; 32]);
+        ctx.reporting_token_version = Some(1);
+        ctx
+    }
+
+    fn wasa_params() -> (WasaSendParams<'static>, [u8; 32]) {
+        let root_secret = [0xAB; 32];
+        // `WasaSendParams` borrows the secret; leak a box so the test can
+        // hold a 'static reference without a fixture struct.
+        let leaked: &'static [u8; 32] = Box::leak(Box::new(root_secret));
+        (
+            WasaSendParams {
+                root_secret: leaked,
+                root_id: "3EB0WASA000000001",
+                own_user_jid: "123456789012345@lid",
+                bot_user_jid: "1807055946647697@bot",
+            },
+            root_secret,
+        )
+    }
+
+    /// Strict protobuf round-trip: decode the bytes as a `Message` and
+    /// require the re-encoding to be byte-identical, i.e. zero trailing
+    /// bytes. A lenient decoder alone would swallow Signal pad bytes.
+    fn assert_strict_message(bytes: &[u8]) -> wa::Message {
+        let decoded =
+            waproto::codec::message_decode(bytes).expect("decrypted WASA plaintext must parse");
+        assert_eq!(
+            waproto::codec::message_to_vec(&decoded),
+            bytes,
+            "decrypted WASA plaintext must have zero trailing bytes"
+        );
+        decoded
+    }
+
+    #[test]
+    fn wasa_envelope_plaintext_parses_strictly_with_zero_trailing_bytes() {
+        let (wasa, root_secret) = wasa_params();
+        let message = bot_dm_message();
+        let ctx = reporting_context();
+        let msg_id = "3EB0WASA000000002";
+
+        let envelope_bytes =
+            wasa_envelope_bytes(&message, Some(&ctx), wasa, msg_id).expect("WASA envelope");
+        let envelope = waproto::codec::message_decode(&envelope_bytes)
+            .expect("envelope must be a Message protobuf");
+        let sealed = envelope
+            .secret_encrypted_message
+            .as_option()
+            .expect("envelope must carry secret_encrypted_message");
+        // whatsmeow `encryptWASAMessage` sets no secretEncType.
+        assert!(sealed.secret_enc_type.is_none());
+        let key = sealed
+            .target_message_key
+            .as_option()
+            .expect("envelope must carry target_message_key");
+        assert_eq!(key.remote_jid.as_deref(), Some("1807055946647697@bot"));
+        assert_eq!(key.from_me, Some(true));
+        assert_eq!(key.id.as_deref(), Some("3EB0WASA000000001"));
+
+        // Open the envelope under the whatsmeow layout spelled out
+        // explicitly (HKDF info = msgID || own || bot, AAD = msgID || 0 ||
+        // own), then strict-parse the inner message.
+        let mut info = Vec::new();
+        info.extend_from_slice(msg_id.as_bytes());
+        info.extend_from_slice(b"123456789012345@lid");
+        info.extend_from_slice(b"1807055946647697@bot");
+        let mut aad = Vec::new();
+        aad.extend_from_slice(msg_id.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(b"123456789012345@lid");
+        let plaintext = crate::bot_message::decrypt_bot_message_with_info(
+            &root_secret,
+            sealed.enc_iv.as_deref().unwrap_or_default(),
+            sealed.enc_payload.as_deref().unwrap_or_default(),
+            &info,
+            &aad,
+        )
+        .expect("WASA payload must decrypt under the whatsmeow layout");
+        let inner = assert_strict_message(&plaintext);
+        assert_eq!(inner.conversation.as_deref(), Some("prueba zapfast"));
+        let inner_mci = inner
+            .message_context_info
+            .as_option()
+            .expect("inner message must carry message_context_info");
+        // Reporting secret + botMetadata (persona id + the empty
+        // capability_metadata whatsmeow sets on the WASA clone).
+        assert_eq!(
+            inner_mci.message_secret.as_deref(),
+            Some([0x42; 32].as_slice())
+        );
+        let bot_meta = inner_mci
+            .bot_metadata
+            .as_option()
+            .expect("inner message must carry botMetadata");
+        assert_eq!(bot_meta.persona_id.as_deref(), Some("1807055946647697$1"));
+        assert!(bot_meta.capability_metadata.is_set());
+    }
+
+    /// The old bug, as a regression guard: the pre-fix path encrypted the
+    /// Signal-padded recipient plaintext, so the decrypted WASA bytes
+    /// carried trailing pad bytes. This test must fail on that layout —
+    /// a decoder that merely tolerates trailing bytes is not enough.
+    #[test]
+    fn wasa_plaintext_with_signal_padding_fails_the_strict_parse() {
+        let (wasa, root_secret) = wasa_params();
+        let message = bot_dm_message();
+        let msg_id = "3EB0WASA000000003";
+
+        // Reproduce the old layout: pad the marshalled message the way
+        // `pad_with_context_from_encoded` did, then wrap it.
+        let mut padded = waproto::codec::message_to_vec(&message);
+        padded.resize(padded.len() + 5, 5);
+        let (payload, iv) = crate::bot_message::encrypt_wasa_message(
+            &padded,
+            &root_secret,
+            msg_id,
+            wasa.own_user_jid,
+            wasa.bot_user_jid,
+        )
+        .expect("WASA encrypt of padded plaintext");
+
+        let mut info = Vec::new();
+        info.extend_from_slice(msg_id.as_bytes());
+        info.extend_from_slice(b"123456789012345@lid");
+        info.extend_from_slice(b"1807055946647697@bot");
+        let mut aad = Vec::new();
+        aad.extend_from_slice(msg_id.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(b"123456789012345@lid");
+        let decrypted = crate::bot_message::decrypt_bot_message_with_info(
+            &root_secret,
+            &iv,
+            &payload,
+            &info,
+            &aad,
+        )
+        .expect("padded payload still decrypts");
+        // The strict check must reject it: the trailing pad bytes are
+        // either an invalid field tag (field 0 for pads 1..=7) or a
+        // wire-type mismatch, so decoding fails — or, for a pad value that
+        // happens to scan as fields, the re-encoding drops the pad.
+        let strict = waproto::codec::message_decode(&decrypted)
+            .map(|decoded| waproto::codec::message_to_vec(&decoded) == decrypted)
+            .unwrap_or(false);
+        assert!(
+            !strict,
+            "strict parse must reject trailing Signal pad bytes"
+        );
     }
 }

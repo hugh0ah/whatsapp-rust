@@ -612,14 +612,26 @@ impl Client {
         // This prevents infinite retry loops and matches WhatsApp Web's behavior.
         // Logged at debug: remote-driven, expected and fully handled — WA Web
         // emits this refusal via WALogger.LOG (informational), not WARN.
+        // Bot retries are rare and diagnostic (a bot asking for a resend
+        // means our send never landed), so they surface at warn.
         if retry_count >= MAX_RETRY_COUNT {
-            debug!(
-                "Refusing retry #{} for message {} from {}: exceeds max attempts ({})",
-                retry_count,
-                ObservedId::new(&message_id),
-                receipt.source.sender.observe(),
-                MAX_RETRY_COUNT
-            );
+            if receipt.source.sender.is_bot() {
+                log::warn!(
+                    "Refusing retry #{} for message {} from bot {}: exceeds max attempts ({})",
+                    retry_count,
+                    ObservedId::new(&message_id),
+                    receipt.source.sender.observe(),
+                    MAX_RETRY_COUNT
+                );
+            } else {
+                debug!(
+                    "Refusing retry #{} for message {} from {}: exceeds max attempts ({})",
+                    retry_count,
+                    ObservedId::new(&message_id),
+                    receipt.source.sender.observe(),
+                    MAX_RETRY_COUNT
+                );
+            }
             wacore::telemetry::retry_refused();
             return Ok(());
         }
@@ -633,6 +645,18 @@ impl Client {
         ) else {
             return Ok(());
         };
+        // Bot retry receipts are rare and diagnostic: a bot asking for a
+        // resend means our send never landed, so they surface at info while
+        // ordinary retries stay at debug.
+        if info.is_bot {
+            log::info!(
+                "retry receipt #{} for message {} in bot chat {} from {}",
+                retry_count,
+                ObservedId::new(&message_id),
+                info.chat.observe(),
+                info.requester.observe()
+            );
+        }
         let route = match validate_retransmission(
             &info.chat,
             &info.requester,
@@ -657,12 +681,21 @@ impl Client {
             .unwrap_or_else(|p| p.into_inner())
             .insert(processing_key.clone())
         {
-            log::debug!(
-                "Ignoring retry for message {} in {} from {}: a retry is already in progress.",
-                ObservedId::new(&message_id),
-                info.chat.observe(),
-                info.requester.observe()
-            );
+            if info.is_bot {
+                log::info!(
+                    "Ignoring retry for message {} in bot chat {} from {}: a retry is already in progress.",
+                    ObservedId::new(&message_id),
+                    info.chat.observe(),
+                    info.requester.observe()
+                );
+            } else {
+                log::debug!(
+                    "Ignoring retry for message {} in {} from {}: a retry is already in progress.",
+                    ObservedId::new(&message_id),
+                    info.chat.observe(),
+                    info.requester.observe()
+                );
+            }
             return Ok(());
         }
         // processing_key isn't needed by name after this point — move it into
@@ -724,11 +757,19 @@ impl Client {
                 retry_count,
             }) == crate::RetryDecision::Drop
         {
-            debug!(
-                "Retry receipt from {} in {} dropped by RetryAdmission policy",
-                info.requester.observe(),
-                info.chat.observe()
-            );
+            if info.is_bot {
+                log::warn!(
+                    "Retry receipt from {} in bot chat {} dropped by RetryAdmission policy",
+                    info.requester.observe(),
+                    info.chat.observe()
+                );
+            } else {
+                debug!(
+                    "Retry receipt from {} in {} dropped by RetryAdmission policy",
+                    info.requester.observe(),
+                    info.chat.observe()
+                );
+            }
             return Ok(());
         }
 
@@ -777,10 +818,18 @@ impl Client {
                     {
                         self.mark_requester_for_fresh_skdm(&info, jid).await;
                     }
-                    log::debug!(
-                        "Ignoring retry for message {message_id}: already handled or not found in cache.",
-                        message_id = ObservedId::new(&message_id)
-                    );
+                    if info.is_bot {
+                        log::warn!(
+                            "Ignoring retry for message {} in bot chat {}: already handled or not found in cache.",
+                            ObservedId::new(&message_id),
+                            info.chat.observe()
+                        );
+                    } else {
+                        log::debug!(
+                            "Ignoring retry for message {message_id}: already handled or not found in cache.",
+                            message_id = ObservedId::new(&message_id)
+                        );
+                    }
                     return Ok(());
                 }
             },
@@ -1149,6 +1198,17 @@ impl Client {
             }
             RetransmissionRoute::Status => unreachable!("status handled above"),
         };
+        // A retry to a bot must carry the same WASA envelope as the first
+        // send: without it the retry is a plain message the server acks but
+        // the bot never reads. Resolved here, not cached with the message, so
+        // a root secret synced since the first send still applies. The
+        // phash-mismatch resend (`resend_dm_to_uncovered_devices`) funnels
+        // through here too, so it gets the envelope the same way.
+        let wasa_params = if chat.is_bot() {
+            self.wasa_params_for_bot(&chat).await
+        } else {
+            None
+        };
         let stanza = wacore::session_engine::publication::PreparedSignal::new(
             wacore::send::prepare_pairwise_retry_stanza_for_role(
                 &mut store_adapter.session_store,
@@ -1162,6 +1222,9 @@ impl Client {
                     account: device_snapshot.account.as_deref(),
                     edit,
                     pre_encoded: pre_encoded.as_deref().map(Vec::as_slice),
+                    wasa: wasa_params
+                        .as_ref()
+                        .map(crate::send::WasaSendParamsOwned::as_borrowed),
                 },
                 self.sending_identity_role(),
             )

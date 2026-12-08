@@ -1711,6 +1711,10 @@ impl Client {
         // Bot DMs carry `messageContextInfo.botMetadata` so the bot backend
         // accepts the message as an invocation: without a persona id the
         // server acks the stanza but never delivers it (single tick forever).
+        // whatsmeow sets only the persona id here; the (empty)
+        // capability_metadata is set on the clone `encryptWASAMessage`
+        // marshals for the WASA envelope (see `wasa_envelope_bytes`), so
+        // the outer message must not carry one.
         // The WASA envelope itself is applied later, in the DM branch, once
         // the final recipient plaintext (with its reporting-token context) is
         // known.
@@ -1721,10 +1725,6 @@ impl Client {
             let bot_meta = mci.bot_metadata.get_or_insert_default();
             if bot_meta.persona_id.is_none() {
                 bot_meta.persona_id = Some(persona_id);
-            }
-            if bot_meta.capability_metadata.is_unset() {
-                bot_meta.capability_metadata =
-                    buffa::MessageField::some(wa::BotCapabilityMetadata::default());
             }
         }
 
@@ -3889,6 +3889,10 @@ impl Client {
                     to.observe()
                 );
             }
+            // The reporting token is derived under the identity the message
+            // is addressed under: our LID for bots (whatsmeow switches
+            // ownID to the LID for @bot), the PN otherwise.
+            let reporting_sender = to.is_bot().then(|| device_snapshot.lid.as_ref()).flatten();
 
             let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
 
@@ -3901,6 +3905,7 @@ impl Client {
                 wacore::send::DmStanzaRequest {
                     own_jid,
                     own_lid: device_snapshot.lid.as_ref(),
+                    reporting_sender,
                     account: device_snapshot.account.as_deref(),
                     to: &stanza_to,
                     message,
@@ -3913,6 +3918,19 @@ impl Client {
                 },
             )
             .await?;
+            if to.is_bot() {
+                log::info!(
+                    target: "Client/Send",
+                    "bot DM {} {}: devices={} wasa={} fanout addressed={} encrypted={} skipped_primary={}",
+                    to.observe(),
+                    ObservedId::new(request_id),
+                    dm_devices.devices().len(),
+                    wasa_params.is_some(),
+                    prepared.recipient_fanout.addressed,
+                    prepared.recipient_fanout.encrypted,
+                    prepared.recipient_fanout.skipped_primary,
+                );
+            }
             (prepared, dm_devices)
         };
         Ok(SendBranchOutput {
@@ -4069,6 +4087,7 @@ impl Client {
             wacore::send::DmStanzaRequest {
                 own_jid,
                 own_lid: Some(own_lid),
+                reporting_sender: None,
                 account: device_snapshot.account.as_deref(),
                 to: &to,
                 message,

@@ -1772,6 +1772,7 @@ mod group_retry {
                         account: Some(&account),
                         edit: None,
                         pre_encoded: pre_encoded.then_some(bytes.as_slice()),
+                        wasa: None,
                     },
                 )
                 .await
@@ -1847,6 +1848,7 @@ mod group_retry {
                     account: Some(&account),
                     edit: Some(crate::types::message::EditAttribute::AdminRevoke),
                     pre_encoded: None,
+                    wasa: None,
                 },
             )
             .await
@@ -1915,6 +1917,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -1984,6 +1987,7 @@ mod group_retry {
                 account: None,
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await;
@@ -2034,6 +2038,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2085,6 +2090,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2148,6 +2154,7 @@ mod group_retry {
                 account: Some(&acc),
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2188,6 +2195,7 @@ mod group_retry {
                 account: Some(&acc),
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2233,6 +2241,7 @@ mod group_retry {
                 account: Some(&wa::ADVSignedDeviceIdentity::default()),
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2270,6 +2279,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: Some(crate::types::message::EditAttribute::AdminRevoke),
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2297,6 +2307,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: Some(crate::types::message::EditAttribute::MessageEdit),
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2335,6 +2346,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await
@@ -2399,6 +2411,7 @@ mod group_retry {
                     account: Some(&pkmsg_account_proto()),
                     edit: None,
                     pre_encoded: None,
+                    wasa: None,
                 },
             )
             .await;
@@ -2489,6 +2502,7 @@ mod group_retry {
                     account: Some(&pkmsg_account_proto()),
                     edit: None,
                     pre_encoded: None,
+                    wasa: None,
                 },
             )
             .await;
@@ -2532,6 +2546,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: Some(&encoded),
+                wasa: None,
             },
         )
         .await
@@ -2866,6 +2881,7 @@ mod group_retry {
                 account: None,
                 edit: None,
                 pre_encoded: None,
+                wasa: None,
             },
         )
         .await;
@@ -6497,6 +6513,7 @@ mod local_identity_change_on_send {
                     DmStanzaRequest {
                         own_jid: &own_jid,
                         own_lid: None,
+                        reporting_sender: None,
                         account: account_present.then_some(&account),
                         to: &to,
                         message: &message,
@@ -6584,6 +6601,7 @@ mod local_identity_change_on_send {
                 DmStanzaRequest {
                     own_jid: &own_jid,
                     own_lid: None,
+                    reporting_sender: None,
                     account: None,
                     to: &to,
                     message: &message,
@@ -6670,6 +6688,7 @@ mod local_identity_change_on_send {
                 DmStanzaRequest {
                     own_jid,
                     own_lid: None,
+                    reporting_sender: None,
                     account: None,
                     to,
                     message: &message,
