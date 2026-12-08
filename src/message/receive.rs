@@ -722,12 +722,31 @@ impl Client {
             let info2 = Arc::clone(&info);
             self.outbound_flush.spawn(&*self.runtime, async move {
                 // Unrecoverable fanouts have no content the phone will resend, so
-                // ack directly. Otherwise PDO is the only recovery (no retry
-                // receipt): ack only once the request is out, or skipped as
+                // ack directly. Otherwise PDO is one recovery; for a view-once
+                // fanout the retry receipt is the other. The fanout carried no
+                // ciphertext, so the media-retry receipt cannot be built: it
+                // encrypts its payload with a key derived from the media key
+                // (`media_retry::encrypt_media_retry_receipt`), and there is
+                // none. The retry receipt needs only the stanza id, and asks
+                // the sender to re-encrypt and re-send the message; the
+                // sender's phone holds the photo, and a full re-send
+                // replaces the placeholder. The retry-count cap (5) bounds
+                // it, and the receipt builder already covers the self-fanout
+                // case (category/recipient so the phone can look the message
+                // up). Ack only once the PDO request is out, or skipped as
                 // ancient, so a transient send failure leaves it queued.
                 let should_ack = if unrecoverable {
                     true
                 } else {
+                    if unavailable_type == crate::types::events::UnavailableType::ViewOnce {
+                        client
+                            .run_retry_receipt_outcome(
+                                &info2,
+                                RetryReason::InvalidMessage,
+                                crate::types::events::DecryptFailMode::Show,
+                            )
+                            .await;
+                    }
                     client.run_pdo_request(&info2).await
                 };
                 if should_ack {
