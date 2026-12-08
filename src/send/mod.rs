@@ -1501,6 +1501,25 @@ impl WasaSendParamsOwned {
     }
 }
 
+/// Chats whose missing WASA root secret already triggered one RegularHigh
+/// snapshot refresh this process. A snapshot that finds nothing must not
+/// repeat on every message to the same bot; a process restart re-arms it,
+/// and a secret arriving through normal sync makes the lookup succeed
+/// before this is ever consulted.
+static WASA_REFRESH_ATTEMPTED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+/// Records a WASA refresh attempt for `chat`; true when this is the first
+/// attempt for the chat in this process.
+fn mark_wasa_refresh_attempted(chat: &Jid) -> bool {
+    let set = WASA_REFRESH_ATTEMPTED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    set.lock()
+        .map(|mut guard| guard.insert(chat.to_non_ad_string()))
+        .unwrap_or(false)
+}
+
 impl Client {
     /// Canonical send entry point. All content shortcuts use this implementation.
     ///
@@ -3881,7 +3900,43 @@ impl Client {
             // an active root secret for the chat; without one the send goes
             // out plain (and the server acks but never delivers it), so log
             // the miss for diagnosis instead of failing the send.
-            let wasa_params = self.wasa_params_for_bot(&to).await;
+            let mut wasa_params = self.wasa_params_for_bot(&to).await;
+            if to.is_bot() && wasa_params.is_none() {
+                // The phone provisions the root secret through the
+                // `wasa_root_secret` app-state collection (RegularHigh). A
+                // companion that paired — or whose client learned the verb —
+                // after that mutation landed never sees it again on
+                // incremental syncs, so the secret stays missing forever and
+                // every bot DM goes out plain. Force one RegularHigh snapshot
+                // so the missed mutation is re-delivered, then re-check
+                // before falling back to plain. Once per chat per process: a
+                // phone that genuinely holds no secret must not pay a
+                // snapshot on every message.
+                if mark_wasa_refresh_attempted(&to) {
+                    match self
+                        .process_app_state_sync_task(crate::WAPatchName::RegularHigh, true)
+                        .await
+                    {
+                        Ok(_) => {
+                            wasa_params = self.wasa_params_for_bot(&to).await;
+                            if wasa_params.is_some() {
+                                log::info!(
+                                    target: "Client/Send",
+                                    "Recovered WASA root secret for {} via RegularHigh snapshot",
+                                    to.observe()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                target: "Client/Send",
+                                "WASA root-secret refresh for {} failed: {e:?}",
+                                to.observe()
+                            );
+                        }
+                    }
+                }
+            }
             if to.is_bot() && wasa_params.is_none() {
                 log::warn!(
                     target: "Client/Send",
