@@ -176,11 +176,53 @@ pub struct DevicePropsOverride {
     pub platform_type: Option<wa::device_props::PlatformType>,
     pub require_full_sync: Option<bool>,
     pub history_sync_config: Option<wa::device_props::HistorySyncConfig>,
+    /// `DeviceProps.deviceName`: the proto's human-readable device-name
+    /// field. Unlike `os`, which some clients reuse as the display name,
+    /// this is the field meant for it — though the phone's Linked Devices
+    /// row is derived from the platform and `os`, not from this field.
+    pub device_name: Option<String>,
 }
 
 impl DevicePropsOverride {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A linked Android phone companion: `os` `"Android"`, a real WhatsApp
+    /// Android release version, `platform_type` `ANDROID_PHONE`, and the
+    /// given name in the proto's `deviceName` field.
+    ///
+    /// The three identity fields travel together: a sender deciding which
+    /// devices to encrypt a view-once photo for sees the platform type, and
+    /// a companion that claims `ANDROID_PHONE` with a desktop `os` or a
+    /// `0.1.0` version is not a phone. The version is WhatsApp Android
+    /// 2.26.47.82 (stable, December 2026).
+    ///
+    /// Note the display trade-off: the phone's Linked Devices row is
+    /// derived from the platform and `os` (roughly "Chrome (Android)"),
+    /// so a companion that announces itself as a phone stops being
+    /// recognizable as ZapFast in that list. `deviceName` carries the name
+    /// anyway — it is the field meant for it — but the row is the phone's
+    /// to render.
+    ///
+    /// Like every `DeviceProps` change, this only takes effect on a fresh
+    /// pairing: the props go out in the registration payload, and a
+    /// `set_device_props` after pairing is stored but never sent on the
+    /// wire. An already-linked device keeps its old props until it is
+    /// unlinked and re-linked with a new QR code.
+    pub fn android_phone(device_name: impl Into<String>) -> Self {
+        Self::new()
+            .with_os("Android")
+            .with_version({
+                let mut proto = wa::device_props::AppVersion::default();
+                proto.primary = Some(2);
+                proto.secondary = Some(26);
+                proto.tertiary = Some(47);
+                proto.quaternary = Some(82);
+                proto
+            })
+            .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
+            .with_device_name(device_name)
     }
 
     pub fn with_os(mut self, os: impl Into<String>) -> Self {
@@ -195,6 +237,11 @@ impl DevicePropsOverride {
 
     pub fn with_platform_type(mut self, platform_type: wa::device_props::PlatformType) -> Self {
         self.platform_type = Some(platform_type);
+        self
+    }
+
+    pub fn with_device_name(mut self, device_name: impl Into<String>) -> Self {
+        self.device_name = Some(device_name.into());
         self
     }
 
@@ -235,6 +282,7 @@ impl DevicePropsOverride {
             && self.platform_type.is_none()
             && self.require_full_sync.is_none()
             && self.history_sync_config.is_none()
+            && self.device_name.is_none()
     }
 }
 
@@ -861,6 +909,9 @@ impl Device {
         if let Some(history_sync_config) = o.history_sync_config {
             props.history_sync_config = buffa::MessageField::some(history_sync_config);
         }
+        if let Some(device_name) = o.device_name {
+            props.device_name = Some(device_name);
+        }
     }
 
     pub fn set_client_profile(&mut self, profile: ClientProfile) {
@@ -1383,6 +1434,65 @@ mod tests {
             Some(wa::client_payload::user_agent::Platform::WEB)
         );
         assert!(payload.web_info.is_set());
+    }
+
+    /// The mobile companion triple reaches the registration payload as one
+    /// coherent identity: Android `os`, a real WhatsApp Android version,
+    /// `ANDROID_PHONE`, and the display name in its own field.
+    #[test]
+    fn android_phone_override_reaches_registration_payload_as_one_coherent_triple() {
+        let mut device = Device::new();
+        device.set_device_props(DevicePropsOverride::android_phone("ZapFast (test)"));
+
+        let props = registration_device_props(&device);
+        assert_eq!(props.os.as_deref(), Some("Android"));
+        assert_eq!(
+            props.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+        let version = props.version.into_option().expect("version");
+        assert_eq!(
+            (
+                version.primary,
+                version.secondary,
+                version.tertiary,
+                version.quaternary
+            ),
+            (Some(2), Some(26), Some(47), Some(82)),
+            "a real WhatsApp Android release, not a placeholder"
+        );
+        assert_eq!(props.device_name.as_deref(), Some("ZapFast (test)"));
+    }
+
+    /// The two halves of the mobile identity agree: the registration
+    /// payload carries the Android props while the login payload carries
+    /// the Android user agent without web info — and neither leaks into
+    /// the other.
+    #[test]
+    fn android_phone_profile_and_props_agree_on_login_and_registration() {
+        let mut device = Device::new();
+        device.set_device_props(DevicePropsOverride::android_phone("ZapFast (test)"));
+        device.set_client_profile(ClientProfile::android("14"));
+
+        let reg_props = registration_device_props(&device);
+        assert_eq!(
+            reg_props.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+
+        device.pn = Some("12345@s.whatsapp.net".parse().unwrap());
+        let payload = device.get_client_payload();
+        let ua = payload.user_agent.as_option().expect("user_agent");
+        assert_eq!(
+            ua.platform,
+            Some(wa::client_payload::user_agent::Platform::ANDROID)
+        );
+        assert_eq!(ua.device.as_deref(), Some("Smartphone"));
+        assert!(payload.web_info.is_unset());
+        assert!(
+            payload.device_pairing_data.is_unset(),
+            "login payload still must not carry device_pairing_data"
+        );
     }
 
     #[test]

@@ -316,6 +316,30 @@ mod tests {
         }
     }
 
+    /// A mobile companion's QR still auto-derives to Chrome (`'1'`): the
+    /// Android letters (`'d'`/`'e'`/`'f'`) need server-side attestation and
+    /// stay behind an explicit opt-in. What the phone sees on the QR is a
+    /// Chrome-type companion; the mobile identity is carried by the
+    /// `DeviceProps` in the registration payload and the `UserAgent` on
+    /// login, not by the QR byte.
+    #[test]
+    fn android_phone_props_derive_chrome_qr_byte_but_android_display() {
+        use crate::pair_code::derive_companion_platform;
+        let props = {
+            let mut proto = wa::DeviceProps::default();
+            proto.os = Some("Android".to_string());
+            proto.platform_type = Some(wa::device_props::PlatformType::ANDROID_PHONE);
+            proto
+        };
+        assert_eq!(
+            companion_web_client_type_for_props(&props),
+            CompanionWebClientType::Chrome,
+        );
+        let (id, display) = derive_companion_platform(&props);
+        assert_eq!(id, CompanionWebClientType::Chrome);
+        assert_eq!(display, "Chrome (Android)");
+    }
+
     #[test]
     fn unconfirmed_platform_types_collapse_to_other() {
         use CompanionWebClientType as C;

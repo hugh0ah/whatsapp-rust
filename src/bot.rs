@@ -23,6 +23,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use wacore::client_profile::ClientProfile;
 use wacore::handshake::NoiseCertPolicy;
 use wacore::proto_helpers::MessageBuilderExt;
 use wacore::runtime::Runtime;
@@ -699,6 +700,7 @@ pub struct BotBuilder<
     event_delivery: EventDelivery,
     raw_handlers: Vec<Arc<dyn EventHandler>>,
     device_props_override: Option<DevicePropsOverride>,
+    client_profile: Option<ClientProfile>,
     pair_code_options: Option<PairCodeOptions>,
     initial_push_name: Option<String>,
     _marker: PhantomData<(B, T, H, R)>,
@@ -724,6 +726,7 @@ impl BotBuilder<MissingBackend, DefaultTransportState, DefaultHttpState, Default
             event_delivery: EventDelivery::default(),
             raw_handlers: Vec::new(),
             device_props_override: None,
+            client_profile: None,
             pair_code_options: None,
             initial_push_name: None,
             _marker: PhantomData,
@@ -742,6 +745,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
             event_delivery: self.event_delivery,
             raw_handlers: self.raw_handlers,
             device_props_override: self.device_props_override,
+            client_profile: self.client_profile,
             pair_code_options: self.pair_code_options,
             initial_push_name: self.initial_push_name,
             _marker: PhantomData,
@@ -1458,6 +1462,33 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self
     }
 
+    /// Override the noise-handshake `ClientPayload` profile: the `UserAgent`
+    /// platform, device, OS version and manufacturer the server sees on
+    /// every login, plus whether the login carries `WebInfo`.
+    ///
+    /// The profile is runtime-only: the device resets to
+    /// [`ClientProfile::web`] on every process start, so set it on every
+    /// build, next to `with_device_props`. Unlike the device props, which
+    /// only go out in the registration payload, the profile is sent on
+    /// every login — a companion that changes it takes the new identity on
+    /// its next connect, with no re-pairing. It must still agree with the
+    /// registered device props: a login that claims `Platform::ANDROID`
+    /// while the registration says `DESKTOP` is not a phone, it is a
+    /// contradiction the server can see.
+    ///
+    /// # Example
+    /// ```rust,ignore
+    /// use wacore::client_profile::ClientProfile;
+    ///
+    /// Bot::builder()
+    ///     .with_backend(backend)
+    ///     .with_client_profile(ClientProfile::android("14"));
+    /// ```
+    pub fn with_client_profile(mut self, profile: ClientProfile) -> Self {
+        self.client_profile = Some(profile);
+        self
+    }
+
     /// Configure pair code authentication to run automatically after connecting.
     ///
     /// When set, the pair code request will be sent automatically after establishing
@@ -1649,6 +1680,21 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
         if let Some(name) = self.initial_push_name {
             persistence_manager
                 .process_command(DeviceCommand::SetPushName(name))
+                .await;
+        }
+
+        if let Some(profile) = self.client_profile {
+            // Field-by-field to avoid Debug-formatting waproto types (keeps
+            // their generated Debug impls out of the binary).
+            info!(
+                "Applying client profile: platform={:?} device={:?} os_version={:?} web_info={}",
+                profile.user_agent_platform as i32,
+                profile.device,
+                profile.os_version,
+                profile.include_web_info,
+            );
+            persistence_manager
+                .process_command(DeviceCommand::SetClientProfile(profile))
                 .await;
         }
 
@@ -2327,6 +2373,81 @@ mod tests {
             device.device_props.version.as_option(),
             Some(&wacore::store::Device::default_device_props_version())
         );
+    }
+
+    #[tokio::test]
+    async fn test_bot_builder_with_client_profile() {
+        let backend = create_test_sqlite_backend().await;
+        let transport = TokioWebSocketTransportFactory::new();
+        let http_client = MockHttpClient;
+
+        let bot = Bot::builder()
+            .with_backend_arc(backend)
+            .with_transport_factory(transport)
+            .with_http_client(http_client)
+            .with_client_profile(ClientProfile::android("14"))
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .expect("Failed to build bot with client profile");
+
+        let client = bot.client();
+        let persistence_manager = client.persistence_manager();
+        let device = persistence_manager.get_device_snapshot();
+
+        // The profile is applied at build, before the client connects.
+        assert_eq!(
+            device.client_profile.user_agent_platform,
+            waproto::whatsapp::client_payload::user_agent::Platform::ANDROID
+        );
+        assert_eq!(device.client_profile.device, "Smartphone");
+        assert_eq!(device.client_profile.os_version, "14");
+        assert!(!device.client_profile.include_web_info);
+    }
+
+    /// The mobile companion identity, end to end through the builder: the
+    /// Android device props, the Android login profile, and the matching
+    /// app version override — all three halves agreeing.
+    #[tokio::test]
+    async fn test_bot_builder_with_mobile_companion_identity() {
+        let backend = create_test_sqlite_backend().await;
+        let transport = TokioWebSocketTransportFactory::new();
+        let http_client = MockHttpClient;
+
+        let bot = Bot::builder()
+            .with_backend_arc(backend)
+            .with_transport_factory(transport)
+            .with_http_client(http_client)
+            .with_device_props(DevicePropsOverride::android_phone("ZapFast (test)"))
+            .with_client_profile(ClientProfile::android("14"))
+            .with_version((2, 26, 47))
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .expect("Failed to build bot with mobile companion identity");
+
+        let client = bot.client();
+        let persistence_manager = client.persistence_manager();
+        let device = persistence_manager.get_device_snapshot();
+
+        assert_eq!(device.device_props.os.as_deref(), Some("Android"));
+        assert_eq!(
+            device.device_props.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+        assert_eq!(
+            device.device_props.device_name.as_deref(),
+            Some("ZapFast (test)")
+        );
+        assert_eq!(
+            device.client_profile.user_agent_platform,
+            waproto::whatsapp::client_payload::user_agent::Platform::ANDROID
+        );
+        // The version override lives on the client at build time; the
+        // device's stored app version is stamped from it when the client
+        // resolves the version on connect, so the snapshot still holds
+        // the default here.
+        assert_eq!(client.override_version, Some((2, 26, 47)));
     }
 
     #[tokio::test]
